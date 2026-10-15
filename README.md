@@ -327,13 +327,10 @@ After CLI runs, the framework prints recently created output paths and cleanup c
 
 ## Telemetry
 
-Every run writes runtime telemetry to `output_directory/.ai_telemetry/` (a per-run
-JSON plus `latest_run.json`) and renders a static dashboard at
-`output_directory/.openwebui/ai_runtime_dashboard.html`.
-
-The same telemetry is optionally exported to a **Langfuse** instance for
-querying: one trace per run, a generation per AI call (model and per-call token
-usage), a span per module phase and per agent tool call.
+Runtime telemetry is exported to **Langfuse**: one trace per run, a generation per
+AI call (model and per-call token usage), a span per module phase and per agent
+tool call. Langfuse is the single telemetry sink — the framework keeps no second
+local copy to fall out of sync.
 
 Start a local Langfuse stack (from the Langfuse checkout):
 
@@ -354,9 +351,9 @@ Then point En3L at it in `.env`:
 | `EN3L_LANGFUSE_ENVIRONMENT` | Langfuse environment label, default `en3l`. |
 
 The export is best-effort by design: with no keys configured, or with the server
-unreachable, the run is unaffected and the JSON telemetry and dashboard are still
-written. The `telemetry` block of `latest_run.json` records whether export was
-enabled and the resulting trace id.
+unreachable, the run is unaffected. The `telemetry` block of the run payload
+records whether export was enabled and the resulting trace id, and the run
+summary prints the trace URL when export is on.
 
 ## Module Progress Isolation
 

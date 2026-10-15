@@ -264,13 +264,16 @@ class FrameworkRuntimeMixin:
 
     @staticmethod
     def _emit_runtime_monitor_hint(payload: dict | None) -> None:
+        """Point at the run's Langfuse trace, when telemetry export is enabled."""
         if not payload:
             return
-        dashboard_path = payload.get("dashboard_path")
-        if dashboard_path:
-            DisplayHandler._emit_message(
-                f"[AI Monitor] OpenWebUI telemetry dashboard written to: {dashboard_path}"
-            )
+        telemetry = payload.get("telemetry") or {}
+        trace_id = telemetry.get("trace_id")
+        if not trace_id:
+            return
+        base_url = str(telemetry.get("base_url") or "").rstrip("/")
+        location = f"{base_url}/trace/{trace_id}" if base_url else str(trace_id)
+        DisplayHandler._emit_message(f"[AI Monitor] Langfuse trace: {location}")
 
     @staticmethod
     def _emit_enel_hint(payload: dict | None) -> None:

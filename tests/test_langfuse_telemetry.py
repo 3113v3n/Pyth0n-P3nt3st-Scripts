@@ -4,7 +4,6 @@ The integration must be invisible when Langfuse is unconfigured (CI, offline
 runs, the test suite itself) and must never raise on a telemetry failure.
 """
 
-import json
 import sys
 from pathlib import Path
 
@@ -290,9 +289,12 @@ def test_observations_outside_a_run_do_not_set_trace_context():
 # ─────────────────────────────────────────────────────────────────────────────
 # AIRuntimeMonitor integration
 # ─────────────────────────────────────────────────────────────────────────────
+# The monitor's own contract (payload shape, trace lifecycle, no local files)
+# is covered by tests/test_ai_runtime_monitor.py. These tests cover the pieces
+# that are specific to the Langfuse exporter being wired in.
 
 
-def test_runtime_monitor_records_telemetry_block_and_trace(tmp_path, monkeypatch):
+def test_runtime_monitor_trace_id_flows_into_the_payload(tmp_path, monkeypatch):
     from utils.shared import ai_runtime_monitor as monitor_module
 
     telemetry = _configured_telemetry()
@@ -308,13 +310,9 @@ def test_runtime_monitor_records_telemetry_block_and_trace(tmp_path, monkeypatch
     assert payload["telemetry"]["trace_id"] == "trace-1"
     assert state.langfuse is None
 
-    written = json.loads((tmp_path / ".ai_telemetry" / "latest_run.json").read_text(encoding="utf-8"))
-    assert written["telemetry"]["trace_id"] == "trace-1"
-    assert written["module"] == "mobile"
 
-
-def test_runtime_monitor_still_writes_json_without_langfuse(tmp_path, monkeypatch):
-    """The existing telemetry files must be unaffected when Langfuse is off."""
+def test_runtime_monitor_is_silent_when_langfuse_is_off(tmp_path, monkeypatch):
+    """With no Langfuse configured the run still completes and reports why."""
     from utils.shared import ai_runtime_monitor as monitor_module
     from utils.shared.langfuse_telemetry import get_telemetry
 
@@ -329,20 +327,10 @@ def test_runtime_monitor_still_writes_json_without_langfuse(tmp_path, monkeypatc
     assert payload["module"] == "va"
     assert payload["telemetry"]["enabled"] is False
     assert payload["telemetry"]["trace_id"] is None
-    assert (tmp_path / ".ai_telemetry" / "latest_run.json").exists()
-    assert (tmp_path / ".openwebui" / "ai_runtime_dashboard.html").exists()
-
-
-def test_dashboard_includes_langfuse_panel(tmp_path):
-    from utils.shared.ai_runtime_monitor import AIRuntimeMonitor
-
-    monitor = AIRuntimeMonitor(tmp_path)
-    state = monitor.start_run(module="mobile", output_directory=tmp_path, ai_client=None, mode="cli_args")
-    monitor.finish_run(state, status="completed", ai_client=None)
-
-    html = (tmp_path / ".openwebui" / "ai_runtime_dashboard.html").read_text(encoding="utf-8")
-    assert "Langfuse Telemetry" in html
-    assert "Open Langfuse trace" in html
+    assert payload["telemetry"]["init_error"] == "langfuse not configured"
+    # Nothing is written locally either way.
+    assert not (tmp_path / ".ai_telemetry").exists()
+    assert not (tmp_path / ".openwebui").exists()
 
 
 # ─────────────────────────────────────────────────────────────────────────────

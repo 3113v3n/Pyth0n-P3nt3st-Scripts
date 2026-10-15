@@ -1,9 +1,19 @@
+"""Tests for the module-run telemetry monitor.
+
+``AIRuntimeMonitor`` owns the run lifecycle and exports the run to Langfuse as a
+single trace. It no longer writes its own telemetry files, so these tests assert
+on the payload it returns and on the Langfuse calls it makes.
+"""
+
 from __future__ import annotations
 
-import json
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from handlers.framework_runtime_mixin import FrameworkRuntimeMixin
+from utils.shared import ai_runtime_monitor as monitor_module
 from utils.shared.ai_runtime_monitor import AIRuntimeMonitor
 
 
@@ -110,7 +120,27 @@ class _RuntimeHarness(FrameworkRuntimeMixin):
         return None
 
 
-def test_ai_runtime_monitor_writes_latest_json_and_openwebui_dashboard(tmp_path):
+@pytest.fixture
+def captured_payloads(monkeypatch):
+    """Record every run payload the framework finalizes."""
+    sink: list[dict[str, Any]] = []
+    original = AIRuntimeMonitor.finish_run
+
+    def _finish_run(self, state, *, status, ai_client, error=None):
+        payload = original(self, state, status=status, ai_client=ai_client, error=error)
+        sink.append(payload)
+        return payload
+
+    monkeypatch.setattr(AIRuntimeMonitor, "finish_run", _finish_run)
+    return sink
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Monitor contract
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_monitor_payload_describes_the_run(tmp_path):
     monitor = AIRuntimeMonitor(tmp_path)
     ai = _AIStub()
 
@@ -122,59 +152,116 @@ def test_ai_runtime_monitor_writes_latest_json_and_openwebui_dashboard(tmp_path)
     )
     payload = monitor.finish_run(state, status="completed", ai_client=ai)
 
-    latest = json.loads((tmp_path / ".ai_telemetry" / "latest_run.json").read_text(encoding="utf-8"))
-    dashboard = (tmp_path / ".openwebui" / "ai_runtime_dashboard.html").read_text(encoding="utf-8")
-
     assert payload["status"] == "completed"
-    assert latest["runtime_summary"]["backend"] == "hermes"
-    assert latest["token_usage"]["total_tokens"] == 18
-    assert latest["runtime_exports"][0].endswith("runtime_summary.json")
-    assert "OpenWebUI AI Runtime Telemetry" in dashboard
-    assert "latest_run.json" in dashboard
+    assert payload["module"] == "internal"
+    assert payload["mode"] == "cli_args"
+    assert payload["runtime_summary"]["backend"] == "hermes"
+    assert payload["token_usage"]["total_tokens"] == 18
+    assert payload["runtime_exports"][0].endswith("runtime_summary.json")
+    assert isinstance(payload["duration_seconds"], float)
 
 
-def test_run_program_interactively_emits_monitored_runtime_and_dashboard(tmp_path):
+def test_monitor_writes_no_local_telemetry_files(tmp_path):
+    """Langfuse is the single sink; no JSON dumps or dashboard are produced."""
+    monitor = AIRuntimeMonitor(tmp_path)
+    ai = _AIStub()
+
+    state = monitor.start_run(
+        module="mobile", output_directory=tmp_path / "out", ai_client=ai, mode="cli_args"
+    )
+    monitor.finish_run(state, status="completed", ai_client=ai)
+
+    assert not (tmp_path / ".ai_telemetry").exists()
+    assert not (tmp_path / ".openwebui").exists()
+    assert not list(tmp_path.glob("**/ai_runtime_dashboard.html"))
+
+
+def test_monitor_closes_the_langfuse_trace(tmp_path, monkeypatch):
+    from tests.test_langfuse_telemetry import _configured_telemetry
+
+    telemetry = _configured_telemetry()
+    monkeypatch.setattr(monitor_module, "get_telemetry", lambda: telemetry)
+
+    monitor = AIRuntimeMonitor(tmp_path)
+    state = monitor.start_run(module="va", output_directory=tmp_path / "out", ai_client=None, mode="cli_args")
+
+    assert state.langfuse is not None
+    assert state.langfuse.trace_id == "trace-1"
+
+    payload = monitor.finish_run(state, status="completed", ai_client=None)
+
+    assert payload["telemetry"]["trace_id"] == "trace-1"
+    assert payload["telemetry"]["enabled"] is True
+    assert state.langfuse is None
+    # Root span opened at start, closed at finish.
+    assert telemetry._client.observations[0].kwargs["name"] == "va assessment"
+    assert telemetry._client.observations[0].ended is True
+
+
+def test_monitor_reports_telemetry_disabled_without_langfuse(tmp_path):
+    monitor = AIRuntimeMonitor(tmp_path)
+    state = monitor.start_run(module="va", output_directory=tmp_path / "out", ai_client=None, mode="interactive")
+    payload = monitor.finish_run(state, status="completed", ai_client=None)
+
+    assert payload["telemetry"]["enabled"] is False
+    assert payload["telemetry"]["trace_id"] is None
+    assert state.langfuse is None
+
+
+def test_monitor_records_failure_reason(tmp_path):
+    monitor = AIRuntimeMonitor(tmp_path)
+    state = monitor.start_run(module="mobile", output_directory=tmp_path / "out", ai_client=None, mode="cli_args")
+
+    payload = monitor.finish_run(state, status="failed", ai_client=None, error="extraction aborted")
+
+    assert payload["status"] == "failed"
+    assert payload["error"] == "extraction aborted"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Framework integration
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_run_program_interactively_monitors_the_run(tmp_path, captured_payloads):
     output_root = tmp_path / "output_directory"
     output_root.mkdir(parents=True)
     harness = _RuntimeHarness(output_root)
 
     harness.run_program_interactively({"module": "internal", "use_args": True})
 
-    latest_path = output_root / ".ai_telemetry" / "latest_run.json"
-    dashboard_path = output_root / ".openwebui" / "ai_runtime_dashboard.html"
-    latest = json.loads(latest_path.read_text(encoding="utf-8"))
-
     assert harness.package_checks == ["internal"]
     assert harness.process_calls[0][0] == "internal"
-    assert latest["module"] == "internal"
-    assert latest["status"] == "completed"
-    assert latest["runtime_summary"]["hermes_runtime"]["agent_connections"]["backend"] == "hermes"
-    assert latest["runtime_exports"][0].endswith("runtime_summary.json")
     assert (output_root / "Internal" / "module-output.txt").exists()
-    assert dashboard_path.exists()
+
+    assert len(captured_payloads) == 1
+    payload = captured_payloads[0]
+    assert payload["module"] == "internal"
+    assert payload["status"] == "completed"
+    assert payload["runtime_summary"]["hermes_runtime"]["agent_connections"]["backend"] == "hermes"
+    assert payload["runtime_exports"][0].endswith("runtime_summary.json")
 
 
-def test_run_program_interactively_tracks_external_module_dashboard(tmp_path):
+def test_run_program_interactively_tracks_external_module(tmp_path, captured_payloads):
     output_root = tmp_path / "output_directory"
     output_root.mkdir(parents=True)
     harness = _RuntimeHarness(output_root)
 
     harness.run_program_interactively({"module": "external", "use_args": True})
 
-    latest = json.loads((output_root / ".ai_telemetry" / "latest_run.json").read_text(encoding="utf-8"))
-    assert latest["module"] == "external"
-    assert latest["runtime_summary"]["backend"] == "hermes"
     assert (output_root / "External" / "module-output.txt").exists()
+    assert captured_payloads[-1]["module"] == "external"
+    assert captured_payloads[-1]["runtime_summary"]["backend"] == "hermes"
 
 
-def test_run_program_interactively_tracks_vulnerability_module_dashboard(tmp_path):
+def test_run_program_interactively_tracks_vulnerability_module(tmp_path, captured_payloads):
     output_root = tmp_path / "output_directory"
     output_root.mkdir(parents=True)
     harness = _RuntimeHarness(output_root)
 
     harness.run_program_interactively({"module": "va", "use_args": True})
 
-    latest = json.loads((output_root / ".ai_telemetry" / "latest_run.json").read_text(encoding="utf-8"))
-    assert latest["module"] == "va"
-    assert latest["runtime_summary"]["hermes_runtime"]["configured_api_keys"] == ["OPENROUTER_API_KEY"]
     assert (output_root / "Vulnerability-Assessment" / "module-output.txt").exists()
+    payload = captured_payloads[-1]
+    assert payload["module"] == "va"
+    assert payload["runtime_summary"]["hermes_runtime"]["configured_api_keys"] == ["OPENROUTER_API_KEY"]
