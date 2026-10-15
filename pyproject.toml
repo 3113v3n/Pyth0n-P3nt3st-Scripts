@@ -19,6 +19,7 @@ dependencies = [
     "anthropic",       # AI backends — default backend in config/agent.yaml
     "aioping",         # ICMP host discovery (internal module)
     "ldap3",           # LDAP lookups (utils/internal/ldap_info.py)
+    "langfuse",        # runtime telemetry export (utils/shared/langfuse_telemetry.py)
     "netifaces2",      # ships the `netifaces` module used for interface listing
     "openpyxl",        # .xlsx read/write for vulnerability analysis
     "opentui",         # interactive terminal UI

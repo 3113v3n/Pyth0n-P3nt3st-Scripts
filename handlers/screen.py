@@ -14,6 +14,7 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
+from utils.shared.langfuse_telemetry import get_telemetry
 from utils.shared.loader import Loader
 
 from .messages import DisplayHandler
@@ -258,16 +259,37 @@ class ScreenHandler(DisplayHandler):
         for the duration of *worker*, matching the pattern used by the internal/mobile/
         VA/agent flows. Returns whatever *worker* returns; re-raises whatever it raises.
         """
+        telemetry = get_telemetry()
+        phase_input = {"prompt": prompt}
+        phase_metadata = {"subtitle": subtitle}
+
         if not opentui_menu_enabled():
-            return worker()
+            with telemetry.span(
+                name=title, input=phase_input, metadata=phase_metadata
+            ) as phase:
+                try:
+                    result = worker()
+                except Exception as error:
+                    phase.update(level="ERROR", status_message=str(error))
+                    raise
+                phase.update(output={"status": "completed"})
+                return result
 
         state: dict[str, Any] = {"result": None, "error": None}
 
         def _run() -> None:
-            try:
-                state["result"] = worker()
-            except Exception as error:  # noqa: BLE001 - re-raised below once the viewer closes
-                state["error"] = error
+            # Runs on the viewer's worker thread; the span attaches to the run
+            # trace explicitly, so thread hops do not start a new trace.
+            with telemetry.span(
+                name=title, input=phase_input, metadata=phase_metadata
+            ) as phase:
+                try:
+                    state["result"] = worker()
+                except Exception as error:  # noqa: BLE001 - re-raised below once the viewer closes
+                    state["error"] = error
+                    phase.update(level="ERROR", status_message=str(error))
+                    return
+                phase.update(output={"status": "completed"})
 
         getter = snapshot_getter or (lambda: {"status_message": status_message, "progress_ratio": 0.0})
         ScreenHandler.show_progress_viewer(

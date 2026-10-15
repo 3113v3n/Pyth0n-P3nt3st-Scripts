@@ -58,3 +58,28 @@ tzdata==2025.3
 urllib3==2.7.0          # Patched for multiple 2026 redirect/decompression advisories
 XlsxWriter==3.2.2       # For writing Excel files
 zipp==3.23.0
+
+# ---------------------------------------------------------------------------
+# Langfuse telemetry
+# ---------------------------------------------------------------------------
+# Runtime telemetry (see utils/shared/langfuse_telemetry.py) is exported to a
+# Langfuse instance. The integration is optional at runtime: with no
+# LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY the exporter is a no-op.
+#
+# NOTE: this file is a hand-maintained convenience lockfile. The transitive pins
+# below reflect what `pip install langfuse` resolved; regenerate the whole file
+# with `pip freeze` from a clean venv when convenient.
+langfuse==5.0.1
+backoff==2.2.1
+wrapt==2.5.1
+requests==2.34.2
+charset-normalizer==3.4.7
+protobuf==7.36.2
+googleapis-common-protos==1.75.5
+opentelemetry-api==1.45.1
+opentelemetry-sdk==1.45.1
+opentelemetry-proto==1.45.1
+opentelemetry-semantic-conventions==0.66b1
+opentelemetry-exporter-otlp-proto-common==1.45.1
+opentelemetry-exporter-otlp-proto-http==1.45.1
+

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .validators import Validator
+from .view_modes import VIEW_MODE_NETWORK
 
 
 class ProgressBar(Validator):
@@ -141,6 +142,7 @@ class ProgressBar(Validator):
             total_scanned = max(0, self.total_scanned)
             progress_ratio = (total_scanned / total_hosts) if total_hosts else 0.0
             return {
+                "view_mode": VIEW_MODE_NETWORK,
                 "mode": self.mode,
                 "subnet": self.subnet,
                 "interface": self.interface,

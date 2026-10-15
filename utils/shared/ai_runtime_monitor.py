@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from utils.shared.langfuse_telemetry import LangfuseRunHandle, get_telemetry
+
 
 @dataclass
 class AIRuntimeMonitorState:
@@ -23,10 +25,19 @@ class AIRuntimeMonitorState:
     started_at_epoch: float
     started_at_iso: str
     runtime_summary: dict[str, Any]
+    # Langfuse trace opened for this run; None when telemetry is unconfigured.
+    langfuse: LangfuseRunHandle | None = None
 
 
 class AIRuntimeMonitor:
-    """Persist monitored AI runtime telemetry and generate a simple OpenWebUI-style dashboard."""
+    """Persist monitored AI runtime telemetry and generate an OpenWebUI-style dashboard.
+
+    Each run is also exported to a local Langfuse instance as a trace (with a
+    generation per AI call and a span per module phase), so telemetry becomes
+    queryable rather than only being dumped to JSON files. The Langfuse side is
+    best-effort: when it is unconfigured or unreachable, the JSON telemetry and
+    dashboard files are written exactly as before.
+    """
 
     def __init__(self, workspace: str | Path) -> None:
         self.workspace = Path(workspace).resolve()
@@ -75,6 +86,19 @@ class AIRuntimeMonitor:
             started_at_iso=self._isoformat(started_at),
             runtime_summary=runtime_summary,
         )
+        # Open the Langfuse trace first so any observation created during the
+        # run (AI generations, module phases) attaches to this trace.
+        state.langfuse = get_telemetry().start_run(
+            module=str(module),
+            mode=str(mode),
+            run_id=run_id,
+            metadata={
+                "workspace": str(state.workspace),
+                "output_directory": str(state.output_directory),
+                "backend": runtime_summary.get("backend"),
+                "model": runtime_summary.get("model"),
+            },
+        )
         payload = self._build_payload(state, status="running", ai_client=ai_client)
         self._write_payload(state, payload)
         self._write_dashboard(state)
@@ -96,6 +120,8 @@ class AIRuntimeMonitor:
         payload = self._build_payload(state, status=status, ai_client=ai_client, error=error)
         self._write_payload(state, payload)
         self._write_dashboard(state)
+        get_telemetry().end_run(status=status, output=payload, error=error)
+        state.langfuse = None
         return payload
 
     def _build_payload(
@@ -136,6 +162,11 @@ class AIRuntimeMonitor:
             "runtime_exports": runtime_exports,
             "generated_outputs": generated_outputs,
             "dashboard_path": str(state.dashboard_path),
+        }
+        telemetry = get_telemetry()
+        payload["telemetry"] = {
+            **telemetry.describe(),
+            "trace_id": state.langfuse.trace_id if state.langfuse else None,
         }
         if error:
             payload["error"] = error
@@ -209,6 +240,7 @@ class AIRuntimeMonitor:
     <section class=\"card\"><h2>Token Usage</h2><div id=\"tokens\">Loading…</div></section>
     <section class=\"card\"><h2>Agent Connections</h2><div id=\"connections\">Loading…</div></section>
     <section class=\"card\"><h2>En3L Orchestration</h2><div id=\"enel\">Loading…</div></section>
+    <section class=\"card\"><h2>Langfuse Telemetry</h2><div id=\"langfuse\">Loading…</div></section>
     <section class=\"card\"><h2>Runtime Exports</h2><ul id=\"exports\"></ul></section>
     <section class=\"card\"><h2>AI Artifacts</h2><ul id=\"artifacts\"></ul></section>
     <section class=\"card\"><h2>Generated Outputs</h2><ul id=\"outputs\"></ul></section>
@@ -236,6 +268,18 @@ class AIRuntimeMonitor:
         <div class=\"pill\">Output: ${tokens.output_tokens || 0}</div>
         <div class=\"pill\">Total: ${tokens.total_tokens || 0}</div>`;
       const connections = (((data.runtime_summary || {}).hermes_runtime || {}).agent_connections || { providers: [] }).providers || [];
+      const telemetry = data.telemetry || {};
+      const traceId = telemetry.trace_id;
+      const traceLink = (traceId && telemetry.base_url)
+        ? "<p><a href='" + telemetry.base_url + "/trace/" + traceId + "' target='_blank' rel='noreferrer'>Open Langfuse trace " + traceId + "</a></p>"
+        : '<p>No Langfuse trace recorded for this run.</p>';
+      const telemetryWarning = telemetry.init_error ? '<p class=warn>' + telemetry.init_error + '</p>' : '';
+      document.getElementById('langfuse').innerHTML =
+        "<div class='pill'>Enabled: " + (telemetry.enabled ? 'yes' : 'no') + "</div>"
+        + "<div class='pill'>Content: " + (telemetry.capture_content ? 'captured (masked)' : 'metadata only') + "</div>"
+        + "<p>Base URL: " + (telemetry.base_url || 'n/a') + "</p>"
+        + traceLink
+        + telemetryWarning;
       document.getElementById('connections').innerHTML = connections.length
         ? connections.map(item => `<div class=\"pill\">${item.provider} → ${item.configured ? 'configured' : 'missing'} (${item.env_var})</div>`).join('')
         : '<p>No Hermes provider connection data captured.</p>';

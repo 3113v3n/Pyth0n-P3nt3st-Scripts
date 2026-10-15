@@ -324,3 +324,55 @@ Generated artifacts are written under `output_directory/`:
 | External | `output_directory/External/` |
 
 After CLI runs, the framework prints recently created output paths and cleanup candidates.
+
+## Telemetry
+
+Every run writes runtime telemetry to `output_directory/.ai_telemetry/` (a per-run
+JSON plus `latest_run.json`) and renders a static dashboard at
+`output_directory/.openwebui/ai_runtime_dashboard.html`.
+
+The same telemetry is optionally exported to a **Langfuse** instance for
+querying: one trace per run, a generation per AI call (model and per-call token
+usage), a span per module phase and per agent tool call.
+
+Start a local Langfuse stack (from the Langfuse checkout):
+
+```bash
+cd /path/to/langfuse && docker compose up -d
+```
+
+Then point En3L at it in `.env`:
+
+| Variable | Purpose |
+|---|---|
+| `LANGFUSE_PUBLIC_KEY` | Project public key. Absent → telemetry export is a no-op. |
+| `LANGFUSE_SECRET_KEY` | Project secret key. Absent → telemetry export is a no-op. |
+| `LANGFUSE_BASE_URL` | Server URL, default `http://localhost:3000`. |
+| `EN3L_LANGFUSE_ENABLED` | Force export on/off, overriding key auto-detection. |
+| `EN3L_LANGFUSE_CAPTURE_CONTENT` | `1` (default) sends prompt/output text after egress redaction; `0` sends metadata only. |
+| `EN3L_LANGFUSE_FLUSH_TIMEOUT` | Seconds to wait for a final flush, default `5`. |
+| `EN3L_LANGFUSE_ENVIRONMENT` | Langfuse environment label, default `en3l`. |
+
+The export is best-effort by design: with no keys configured, or with the server
+unreachable, the run is unaffected and the JSON telemetry and dashboard are still
+written. The `telemetry` block of `latest_run.json` records whether export was
+enabled and the resulting trace id.
+
+## Module Progress Isolation
+
+Each module renders its own OpenTUI progress layout, selected from the
+`view_mode` its snapshot publishes (`utils/shared/view_modes.py`):
+
+| Module | `view_mode` | Layout |
+|---|---|---|
+| Internal | `network_scan` | Responsive/unresponsive host panels, subnet, interface |
+| En3L agent | `agent` | Step counter, active tool, token budget |
+| Mobile, VA, Password, External | `task` | Status, progress meter, item counter, recent activity |
+
+A snapshot that publishes no `view_mode` falls back to `task`, never to the
+network layout. To verify this still holds after changes:
+
+```bash
+PYTHONPATH=. python scripts/verify_module_progress_isolation.py
+```
+

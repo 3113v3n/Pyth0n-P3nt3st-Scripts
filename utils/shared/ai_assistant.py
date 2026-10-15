@@ -31,6 +31,7 @@ try:
 except ImportError:
     _PANDAS_AVAILABLE = False
 
+from utils.shared.langfuse_telemetry import get_telemetry
 from utils.shared.redaction import (
     apply_egress_redaction,
     password_policy_summary,
@@ -103,18 +104,57 @@ class PentestAI:
         SECURITY: every prompt funnels through here, so this is where egress
         redaction is enforced. Credential-shaped values are masked before the
         text leaves the process unless EN3L_AI_EGRESS_ALLOW_RAW=1 is set.
+
+        The call is also recorded as a Langfuse generation with per-call token
+        usage, so module-level AI analysis shows up in the run's trace.
         """
         if not self.enabled or self._backend is None:
             return "[AI features disabled — configure the selected backend to enable]"
         safe_content = apply_egress_redaction(user_content)
+        max_tokens = getattr(self._cfg, "max_response_tokens", 1024) if self._cfg else 1024
+        telemetry = get_telemetry()
+        model = str(getattr(self, "model", "") or "")
+        usage_before = self._usage_snapshot()
         try:
-            return self._backend.ask(
-                system_prompt,
-                safe_content,
-                max_tokens=getattr(self._cfg, "max_response_tokens", 1024) if self._cfg else 1024,
-            )
+            with telemetry.generation(
+                name=f"{self.backend} analysis",
+                model=model,
+                input=safe_content,
+                metadata={"backend": self.backend},
+            ) as generation:
+                response = self._backend.ask(
+                    system_prompt,
+                    safe_content,
+                    max_tokens=max_tokens,
+                )
+                generation.update(output=response)
+                generation.record_usage(self._usage_delta(usage_before))
+                return response
         except Exception as exc:
             return f"[AI analysis unavailable: {exc}]"
+
+    def _usage_snapshot(self) -> dict[str, int]:
+        backend = getattr(self, "_backend", None)
+        if backend is None:
+            return {"input_tokens": 0, "output_tokens": 0}
+        try:
+            return {
+                "input_tokens": int(backend.get_token_usage().get("input_tokens", 0) or 0),
+                "output_tokens": int(backend.get_token_usage().get("output_tokens", 0) or 0),
+            }
+        except Exception:
+            return {"input_tokens": 0, "output_tokens": 0}
+
+    def _usage_delta(self, before: dict[str, int]) -> dict[str, int]:
+        """Per-call token usage: the backend tracks cumulative totals."""
+        after = self._usage_snapshot()
+        input_tokens = max(0, after["input_tokens"] - before["input_tokens"])
+        output_tokens = max(0, after["output_tokens"] - before["output_tokens"])
+        return {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+        }
 
     def get_token_usage_snapshot(self) -> dict[str, int]:
         backend = getattr(self, "_backend", None)

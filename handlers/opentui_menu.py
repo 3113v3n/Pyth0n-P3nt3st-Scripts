@@ -14,6 +14,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 
+from utils.shared.view_modes import (
+    VIEW_MODE_AGENT,
+    VIEW_MODE_NETWORK,
+    progress_layout_for,
+)
+
 
 def _box_width(value: int | str) -> int:
     """Narrow a layout width for opentui's ``Box`` signature.
@@ -1800,7 +1806,7 @@ async def _render_opentui_progress_display(
         use_keyboard(_handle_key)
 
         snapshot = dict(snapshot_signal() or {})
-        view_mode = normalize_menu_text(snapshot.get("view_mode", "scan")).lower() or "scan"
+        view_mode = progress_layout_for(snapshot)
         renderer_width = max(96, int(getattr(renderer, "width", 120) or 120))
         layout_direction = "row" if renderer_width >= 110 else "column"
         progress_ratio = float(snapshot.get("progress_ratio", 0.0) or 0.0)
@@ -1810,7 +1816,7 @@ async def _render_opentui_progress_display(
         output_tokens = int(token_usage.get("output_tokens", 0) or 0)
         total_tokens = int(token_usage.get("total_tokens", 0) or 0)
 
-        if view_mode == "agent":
+        if view_mode == VIEW_MODE_AGENT:
             safe_height = max(18, int(getattr(renderer, "height", 40) or 40))
             layout_direction = _agent_progress_layout_direction(
                 renderer_width=renderer_width,
@@ -1950,6 +1956,111 @@ async def _render_opentui_progress_display(
                     Text(lambda: normalize_menu_text(footer), fg="#CBD5E1"),
                     Text(
                         lambda: f"Agent → step {current_step}/{max_steps or '?'} • {total_tokens} tokens",
+                        fg="#4ADE80",
+                        bold=True,
+                    ),
+                    border=True,
+                    border_style="rounded",
+                    border_color="#475569",
+                    background_color="#020617",
+                    padding=1,
+                    flex_direction="row",
+                    justify_content="space-between",
+                    gap=2,
+                ),
+                padding=1,
+                gap=1,
+                background_color="#020617",
+            )
+
+        if view_mode != VIEW_MODE_NETWORK:
+            # Generic task layout. Modules that are not network sweeps (mobile,
+            # VA, credential testing, external pipeline) land here, so a mobile
+            # APK scan never renders host panels.
+            task_label = normalize_menu_text(snapshot.get("task_label", ""))
+            task_kind = normalize_menu_text(snapshot.get("task_kind", ""))
+            unit_label = normalize_menu_text(snapshot.get("unit_label", "items")) or "items"
+            processed = int(snapshot.get("total_scanned", 0) or 0)
+            total_items = int(snapshot.get("total_hosts", 0) or 0)
+            task_elapsed = float(snapshot.get("elapsed_seconds", 0.0) or 0.0)
+            recent_items = [str(item) for item in snapshot.get("recent_items", [])][:14]
+            context_lines = [f"Elapsed: {task_elapsed:0.1f}s"]
+            if task_kind:
+                context_lines.insert(0, f"Task: {task_kind}")
+            if task_label:
+                context_lines.insert(0, f"Target: {task_label}")
+            if snapshot.get("interrupted"):
+                context_lines.append("State: interrupted")
+            elif snapshot.get("finished"):
+                context_lines.append("State: finished")
+
+            return Box(
+                Box(
+                    Text(lambda: f"✦ {normalize_menu_text(title)}", fg="#F472B6", bold=True),
+                    Text(lambda: normalize_menu_text(subtitle), fg="#C4B5FD"),
+                    Text(lambda: normalize_menu_text(prompt), fg="#67E8F9"),
+                    border=True,
+                    border_style="rounded",
+                    border_color="#7C3AED",
+                    background_color="#1E1B4B",
+                    padding=1,
+                    gap=1,
+                ),
+                Box(
+                    Box(
+                        Text("Task Status", fg="#A78BFA", bold=True),
+                        Text(status_message or "Preparing...", fg="#FCD34D"),
+                        Text(_render_progress_meter(progress_ratio), fg="#67E8F9", bold=True),
+                        Text(
+                            lambda: f"Processed: {processed}/{total_items or '?'} {unit_label}",
+                            fg="#E2E8F0",
+                        ),
+                        *[Text(line, fg="#94A3B8") for line in context_lines],
+                        border=True,
+                        border_style="rounded",
+                        border_color="#4C1D95",
+                        background_color="#1E1B4B",
+                        padding=1,
+                        gap=1,
+                        flex_grow=1,
+                        min_width=38,
+                    ),
+                    Box(
+                        Text("Recent Activity", fg="#22D3EE", bold=True),
+                        *[
+                            Text(item, fg="#E2E8F0")
+                            for item in (recent_items or ["No activity recorded yet."])
+                        ],
+                        border=True,
+                        border_style="rounded",
+                        border_color="#0F766E",
+                        background_color="#042F2E",
+                        padding=1,
+                        gap=1,
+                        flex_grow=1,
+                        min_width=38,
+                    ),
+                    Box(
+                        Text("AI / Token Usage", fg="#F59E0B", bold=True),
+                        Text(f"Input tokens: {input_tokens}", fg="#E2E8F0"),
+                        Text(f"Output tokens: {output_tokens}", fg="#E2E8F0"),
+                        Text(f"Total tokens: {total_tokens}", fg="#4ADE80", bold=True),
+                        border=True,
+                        border_style="rounded",
+                        border_color="#92400E",
+                        background_color="#451A03",
+                        padding=1,
+                        gap=1,
+                    ),
+                    flex_direction=layout_direction,
+                    gap=1,
+                    flex_grow=1,
+                    align_items="stretch",
+                ),
+                Box(
+                    Text(lambda: normalize_menu_text(footer), fg="#CBD5E1"),
+                    Text(
+                        lambda: f"Progress → {processed}/{total_items or '?'}",
                         fg="#4ADE80",
                         bold=True,
                     ),

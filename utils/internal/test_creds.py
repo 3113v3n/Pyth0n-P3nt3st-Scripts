@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 from handlers.messages import DisplayHandler
+from utils.shared.view_modes import VIEW_MODE_TASK
 
 from ..shared import Commands
 from ..shared.colors import Bcolors
@@ -98,11 +99,18 @@ class CredentialsUtil(Bcolors):
         progress_ratio = (processed / total) if total else 0.0
         elapsed = max(0.0, time.monotonic() - snapshot["started_at"]) if snapshot["started_at"] else 0.0
         return {
+            # Task view: credential testing walks an account list, not hosts.
+            "view_mode": VIEW_MODE_TASK,
+            "mode": "credential-test",
+            "task_label": self.target,
+            "task_kind": f"Credential testing ({self._protocol})",
+            "unit_label": "accounts",
             "status_message": snapshot["status_message"],
             "progress_ratio": progress_ratio,
             "total_scanned": processed,
             "total_hosts": total,
             "elapsed_seconds": elapsed,
+            "recent_items": [],
             "token_usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
         }
 

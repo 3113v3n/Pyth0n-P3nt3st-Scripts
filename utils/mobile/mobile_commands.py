@@ -11,6 +11,7 @@ from pathlib import Path
 
 from handlers import FileHandler, ScreenHandler
 from utils.shared import Commands, Config, CustomDecorators
+from utils.shared.view_modes import VIEW_MODE_TASK
 
 from .api_key_checks import MobileApiKeyChecksMixin
 from .dynamic_validation import MobileDynamicValidationMixin
@@ -116,18 +117,20 @@ class MobileCommands(
             if snapshot["app_total"] > 1
             else ""
         )
+        # Task view: mobile is not a network scan, so it must not populate the
+        # network snapshot's subnet/interface/responsive-host fields. Those are
+        # rendered only by the internal module's network layout.
         return {
+            "view_mode": VIEW_MODE_TASK,
             "mode": "mobile",
-            "subnet": snapshot["app_name"] or self.file_name,
-            "interface": self.file_type or "n/a",
+            "task_label": snapshot["app_name"] or self.file_name,
+            "task_kind": f"Mobile static analysis ({self.file_type or 'application'})",
+            "unit_label": "files",
             "status_message": f"{app_prefix}{snapshot['status_message']}",
-            "last_scanned_ip": "",
+            # Generic processed/total counters (not host counts).
             "total_scanned": processed,
             "total_hosts": total,
-            "live_count": 0,
-            "unresponsive_count": 0,
-            "recent_live": [],
-            "recent_unresponsive": [],
+            "recent_items": [],
             "token_usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
             "progress_ratio": progress_ratio,
             "elapsed_seconds": elapsed,
