@@ -9,6 +9,7 @@ from handlers.messages import DisplayHandler
 from utils.shared.text_formatting import section_header, wrap_text_block
 
 from .models import Finding
+from .text_escape_helpers import humanize_evidence_text
 
 
 class MobileReportingMixin:
@@ -292,7 +293,7 @@ class MobileReportingMixin:
                     "category": finding.category,
                     "title": finding.title,
                     "file": finding.file,
-                    "evidence": finding.evidence,
+                    "evidence": humanize_evidence_text(finding.evidence),
                     "masvs": masvs_tags,
                     "mastg": mastg_tags,
                     "mapping_confidence": confidence,
@@ -362,7 +363,7 @@ class MobileReportingMixin:
                 self._write_field(
                     fh,
                     "  EVIDENCE",
-                    finding.evidence,
+                    humanize_evidence_text(finding.evidence),
                     wrap_width=self.REPORT_WRAP_WIDTH - 8,
                     indent="    ",
                     subsequent_indent="    ",
@@ -376,7 +377,10 @@ class MobileReportingMixin:
 
     @classmethod
     def _compact_evidence(cls, evidence: str, limit: int = 180) -> str:
-        flattened = " ".join(str(evidence or "").split())
+        # Evidence captured from smali carries Java escape sequences when the
+        # underlying string literal held non-printable (often encrypted) bytes.
+        # Decode and summarise it so the report line is readable.
+        flattened = humanize_evidence_text(evidence)
         if len(flattened) <= limit:
             return flattened
         return f"{flattened[: limit - 3]}..."
@@ -634,7 +638,9 @@ class MobileReportingMixin:
                 MobileReportingMixin._write_field(
                     fh,
                     "  DECODED",
-                    MobileReportingMixin._indent_multiline_value(decoded_text),
+                    MobileReportingMixin._indent_multiline_value(
+                        humanize_evidence_text(decoded_text)
+                    ),
                     wrap_width=100,
                     indent="    ",
                     subsequent_indent="      ",
@@ -710,7 +716,11 @@ class MobileReportingMixin:
                         fh, "SOURCE", source, indent="    ", subsequent_indent="      "
                     )
                 MobileReportingMixin._write_field(
-                    fh, "VALUE", value, indent="    ", subsequent_indent="      "
+                    fh,
+                    "VALUE",
+                    humanize_evidence_text(value),
+                    indent="    ",
+                    subsequent_indent="      ",
                 )
                 MobileReportingMixin._write_field(
                     fh, "REFERENCE COUNT", len(files), indent="    ", subsequent_indent="      "

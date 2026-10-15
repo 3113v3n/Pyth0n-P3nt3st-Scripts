@@ -21,6 +21,7 @@ All notable project changes should be recorded in this file.
 - `normalize_domain` only strips a leading URL scheme; the previous global `str.replace()` corrupted domains such as `httpbin.org`.
 - The Hermes CLI fallback builds an argv list instead of a shell string split with POSIX quoting, which had mangled prompts containing quotes or newlines.
 - Corrected twelve annotations that used the builtin `callable` function as a type.
+- Mobile reports no longer print raw Java/Smali escape sequences. baksmali escapes every non-printable byte inside a string literal, so evidence captured from obfuscated (PairIP-style, runtime-decrypted) APKs read as `\u00cd\u001bnb\u00c3\\g...`. New `utils/mobile/text_escape_helpers.py` decodes those escapes and, when the decoded bytes are a binary blob rather than text, replaces them with a readable descriptor — `<obfuscated/encrypted data: 48 bytes sampled, 62% printable> hex=30 30 63 64 ...`. Text that decodes cleanly is still shown as text, and non-ASCII scripts are not mistaken for blobs. Applied at the report render boundary (integrity inline lines, findings `EVIDENCE`, obfuscated string-map `VALUE`, base64 `DECODED`, taxonomy JSON) so `finding.evidence` itself stays raw and the suggested `rg` PoC commands still match the original smali.
 
 ### Changed
 - Added `pyproject.toml` project metadata with direct runtime dependencies, `dev`/`openai`/`gemini` optional extras, and coverage configuration.
