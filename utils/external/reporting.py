@@ -19,7 +19,6 @@ from .external_constants import (
     PHASE_VULNS,
 )
 
-
 # Phase metadata: title shown in the report and the result keys we summarise.
 _PHASE_META = {
     PHASE_RECON: ("Subdomain Reconnaissance", ("subdomains_file", "resolved_file", "subdomain_count", "resolved_count")),

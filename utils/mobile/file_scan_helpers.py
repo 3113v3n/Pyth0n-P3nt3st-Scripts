@@ -143,9 +143,21 @@ def scan_single_file(
             result["base64"].append(
                 build_base64_entry(rel_file, token, decoded_text, decoded_format)
             )
+            for match in constants.URL_RE.findall(decoded_text):
+                if is_valuable_url(match):
+                    canonical_url = canonicalize_url(match)
+                    if canonical_url:
+                        result["urls"].add(canonical_url)
 
+    rel_lower = rel_file.lower()
+    _cleartext_skip_prefixes = tuple(getattr(constants, "CLEARTEXT_SKIP_PATH_PREFIXES", ()))
+    _cleartext_skip_suffixes = tuple(getattr(constants, "CLEARTEXT_SKIP_SUFFIXES", ()))
+    _is_doc_file = (
+        any(rel_lower.startswith(p) for p in _cleartext_skip_prefixes)
+        or any(rel_lower.endswith(s) for s in _cleartext_skip_suffixes)
+    )
     for url in result["urls"]:
-        if url.lower().startswith("http://"):
+        if url.lower().startswith("http://") and not _is_doc_file:
             result["risk_findings"].append(
                 Finding(
                     category="network_security",
@@ -156,7 +168,16 @@ def scan_single_file(
                 )
             )
 
-    risks, controls = scan_text_for_indicators(searchable, rel_file)
+    # Suppress TLS indicator scanning for known library implementations that are
+    # expected to reference HostnameVerifier / X509TrustManager internally.
+    _tls_library_prefixes = tuple(getattr(constants, "TLS_LIBRARY_PATH_PREFIXES", ()))
+    _is_tls_library = any(rel_lower.startswith(p) for p in _tls_library_prefixes)
+    try:
+        risks, controls = scan_text_for_indicators(searchable, rel_file, skip_tls=_is_tls_library)
+    except TypeError:
+        # Backward compatibility for tests/callers still using the legacy
+        # two-argument callback signature.
+        risks, controls = scan_text_for_indicators(searchable, rel_file)
     result["risk_findings"].extend(risks)
     result["control_findings"].extend(controls)
 

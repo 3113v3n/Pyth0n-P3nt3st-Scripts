@@ -5,12 +5,15 @@ from __future__ import annotations
 from .models import Finding
 
 
-def scan_text_for_indicators(constants, text: str, rel_file: str) -> tuple[list[Finding], list[Finding]]:
+def scan_text_for_indicators(constants, text: str, rel_file: str, *, skip_tls: bool = False) -> tuple[list[Finding], list[Finding]]:
     lowered = text.lower()
     risks: list[Finding] = []
     controls: list[Finding] = []
 
     for category, title, severity, needles in constants.RISK_INDICATORS:
+        # Suppress TLS-category indicators for known library implementations.
+        if skip_tls and category == "tls":
+            continue
         for needle in needles:
             n = needle.lower()
             if n in lowered:

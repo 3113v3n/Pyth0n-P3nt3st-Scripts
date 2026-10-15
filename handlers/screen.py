@@ -1,20 +1,18 @@
 try:
     import readline  # noqa: F401  # Enables history/arrow navigation in input()
+    readline.parse_and_bind("set editing-mode emacs")
+    readline.parse_and_bind(r'"\e[A": previous-history')
+    readline.parse_and_bind(r'"\e[B": next-history')
 except Exception:  # pragma: no cover - platform dependent
-    readline = None
-else:  # pragma: no cover - runtime capability
-    try:
-        readline.parse_and_bind("set editing-mode emacs")
-        readline.parse_and_bind(r'"\e[A": previous-history')
-        readline.parse_and_bind(r'"\e[B": next-history')
-    except Exception:
-        pass
+    pass
 
 import os
 import re
 import shutil
 import textwrap
+import threading
 from collections.abc import Callable
+from typing import Any
 
 from utils.shared.loader import Loader
 
@@ -23,6 +21,8 @@ from .navigation import BackToPreviousMenu, check_navigation_command, sanitize_d
 from .opentui_menu import (
     build_menu_options,
     ensure_opentui_menu_enabled,
+    opentui_menu_enabled,
+    run_opentui_agent_console,
     run_opentui_menu,
     run_opentui_multi_select,
     run_opentui_progress_display,
@@ -39,6 +39,7 @@ class ScreenHandler(DisplayHandler):
     _lines_since_nav_hint = 10**9
     _ansi_escape_re = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
     _output_transcript: list[str] = []
+    _transcript_lock = threading.RLock()
 
     def __init__(self):
         super().__init__()
@@ -69,9 +70,10 @@ class ScreenHandler(DisplayHandler):
         """Track approximate output line usage to infer hint visibility."""
         state_cls = ScreenHandler
         if isinstance(text_or_line_count, str):
-            sanitized = state_cls._ansi_escape_re.sub("", str(text_or_line_count or "")).strip()
-            if sanitized:
-                state_cls._output_transcript.append(sanitized)
+            sanitized = state_cls._ansi_escape_re.sub("", str(text_or_line_count or ""))
+            if sanitized.strip():
+                with state_cls._transcript_lock:
+                    state_cls._output_transcript.append(sanitized.rstrip())
         if not state_cls._nav_hint_visible:
             return
         if isinstance(text_or_line_count, int):
@@ -87,13 +89,32 @@ class ScreenHandler(DisplayHandler):
 
     @classmethod
     def clear_output_transcript(cls) -> None:
-        ScreenHandler._output_transcript = []
+        with ScreenHandler._transcript_lock:
+            ScreenHandler._output_transcript = []
 
     @classmethod
     def consume_output_transcript(cls) -> str:
-        transcript = "\n\n".join(ScreenHandler._output_transcript).strip()
-        ScreenHandler._output_transcript = []
+        with ScreenHandler._transcript_lock:
+            transcript = "\n\n".join(ScreenHandler._output_transcript).strip()
+            ScreenHandler._output_transcript = []
         return transcript
+
+    @classmethod
+    def peek_output_transcript(cls, *, limit: int | None = None) -> list[str]:
+        with ScreenHandler._transcript_lock:
+            entries = list(ScreenHandler._output_transcript)
+
+        lines: list[str] = []
+        for entry in entries:
+            parts = str(entry).splitlines() or [str(entry)]
+            lines.extend(parts)
+
+        if limit is None:
+            return lines
+        safe_limit = max(0, int(limit))
+        if safe_limit == 0:
+            return []
+        return lines[-safe_limit:]
 
     @classmethod
     def note_screen_cleared(cls) -> None:
@@ -117,7 +138,7 @@ class ScreenHandler(DisplayHandler):
             menu_selection: str,
             options: list | tuple,
             check_range_string: str,
-            check_range_function: callable,
+            check_range_function: Callable[[int], bool],
             start_color: str,
             end_color: str,
             **kwargs):
@@ -216,10 +237,78 @@ class ScreenHandler(DisplayHandler):
             cancel=cancel,
         )
 
+    @staticmethod
+    def run_blocking_with_progress(
+        *,
+        title: str,
+        prompt: str,
+        subtitle: str,
+        worker: Callable[[], object],
+        snapshot_getter: Callable[[], dict] | None = None,
+        status_message: str = "Working...",
+        footer: str = "Esc/q requests a graceful stop • final results open after completion",
+        cancel: Callable[[], object] | None = None,
+    ) -> object:
+        """Run *worker* synchronously, or inside an OpenTUI progress viewer when available.
+
+        Blocking module work (scan pipelines, report generation, AI calls) must never
+        run directly while OpenTUI is active: stdout stays suppressed for the TUI and
+        with no active render session the screen goes idle with no output until the
+        call returns. This keeps a render session (and live snapshot polling) alive
+        for the duration of *worker*, matching the pattern used by the internal/mobile/
+        VA/agent flows. Returns whatever *worker* returns; re-raises whatever it raises.
+        """
+        if not opentui_menu_enabled():
+            return worker()
+
+        state: dict[str, Any] = {"result": None, "error": None}
+
+        def _run() -> None:
+            try:
+                state["result"] = worker()
+            except Exception as error:  # noqa: BLE001 - re-raised below once the viewer closes
+                state["error"] = error
+
+        getter = snapshot_getter or (lambda: {"status_message": status_message, "progress_ratio": 0.0})
+        ScreenHandler.show_progress_viewer(
+            title=title,
+            prompt=prompt,
+            subtitle=subtitle,
+            snapshot_getter=getter,
+            worker=_run,
+            footer=footer,
+            cancel=cancel,
+        )
+        if state["error"] is not None:
+            raise state["error"]
+        return state["result"]
+
+    @staticmethod
+    def show_agent_console(
+        *,
+        title: str,
+        prompt: str,
+        body: str,
+        details: tuple[str, ...] = (),
+        subtitle: str = "",
+        initial_value: str = "",
+        footer: str = "Tab switches mode • Enter submits • ↑/↓ scroll • Esc/q exits the console",
+    ):
+        ensure_opentui_menu_enabled(context=f"the '{title}' agent console")
+        return run_opentui_agent_console(
+            title=title,
+            prompt=prompt,
+            body=body,
+            details=details,
+            subtitle=subtitle,
+            initial_value=initial_value,
+            footer=footer,
+        )
+
     def get_file_path(
         self,
         prompt: str,
-        check_exists: callable,
+        check_exists: Callable[[str], bool],
         *,
         require_file: bool = False,
     ):
@@ -403,7 +492,7 @@ class ScreenHandler(DisplayHandler):
     def validate_user_choice(
             self,
             options: set,
-            get_user_input: callable,
+            get_user_input: Callable[..., str | None],
             text: str,
             *,
             default: str | None = None,
@@ -428,7 +517,7 @@ class ScreenHandler(DisplayHandler):
     @staticmethod
     def display_files_onscreen(
             directory: str,
-            display_saved_files: callable,
+            display_saved_files: Callable[..., tuple],
             **kwargs) -> tuple:
         """Display files in directory with extension filter"""
         files = display_saved_files(

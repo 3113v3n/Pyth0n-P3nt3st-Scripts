@@ -12,6 +12,8 @@ def _display_handler_suppressed() -> bool:
     try:
         from handlers.messages import DisplayHandler
 
+        if hasattr(DisplayHandler, "terminal_output_captured"):
+            return DisplayHandler.terminal_output_captured()
         return DisplayHandler.stdout_suppressed()
     except Exception:
         return False

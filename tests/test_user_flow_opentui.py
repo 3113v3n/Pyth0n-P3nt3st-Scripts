@@ -151,3 +151,107 @@ def test_external_ui_handler_uses_prompt_for_choice_for_safe_mode(monkeypatch):
     assert result["operator_tag"] == ""
     assert result["phases"] == ("recon", "urls")
     assert any("safe mode" in prompt["prompt"].lower() for prompt in prompts)
+
+
+def test_agent_ui_handler_summarizes_enabled_modules_and_selected_backend(monkeypatch):
+    handler = _FlowHarness()
+    prompts = []
+    captured_scope_prompt = {}
+    responses = iter(["anthropic", "claude-opus-4-6", "all"])
+
+    class _CfgStub:
+        backend = "anthropic"
+        model = "claude-opus-4-6"
+        models = {"anthropic": "claude-opus-4-6"}
+
+        @staticmethod
+        def is_module_enabled(module):
+            return module in {"mobile", "external", "va"}
+
+    monkeypatch.setattr("utils.shared.agent_config.AgentConfig.load", lambda: _CfgStub())
+    monkeypatch.setattr(handler, "_agent_has_credentials", lambda backend: True)
+
+    def fake_prompt_for_choice(**kwargs):
+        prompts.append(kwargs)
+        return next(responses)
+
+    def fake_get_user_input(prompt, default=None):
+        captured_scope_prompt["prompt"] = prompt
+        return "Assess example.com"
+
+    monkeypatch.setattr(handler, "prompt_for_choice", fake_prompt_for_choice)
+    monkeypatch.setattr(handler, "get_user_input", fake_get_user_input)
+
+    result = handler.agent_ui_handler()
+
+    assert "Enabled now: mobile, external, va." in prompts[2]["prompt"]
+    assert result["modules"] == ["mobile", "external", "va"]
+    assert "backend: anthropic" in captured_scope_prompt["prompt"]
+    assert "model: claude-opus-4-6" in captured_scope_prompt["prompt"]
+
+
+def test_agent_ui_handler_backend_choices_include_hermes_when_runtime_is_ready(monkeypatch):
+    handler = _FlowHarness()
+    prompts = []
+    responses = iter(["hermes", "hermes-agent", "all"])
+
+    class _CfgStub:
+        backend = "hermes"
+        model = "hermes-agent"
+        models = {"hermes": "hermes-agent"}
+
+        @staticmethod
+        def is_module_enabled(module):
+            return module in {"mobile", "external"}
+
+    monkeypatch.setattr("utils.shared.agent_config.AgentConfig.load", lambda: _CfgStub())
+    monkeypatch.setattr(handler, "_agent_has_credentials", lambda backend: True)
+
+    def fake_prompt_for_choice(**kwargs):
+        prompts.append(kwargs)
+        return next(responses)
+
+    monkeypatch.setattr(handler, "prompt_for_choice", fake_prompt_for_choice)
+    monkeypatch.setattr(handler, "get_user_input", lambda prompt, default=None: "Assess example.com")
+
+    result = handler.agent_ui_handler()
+
+    backend_values = [choice["value"] for choice in prompts[0]["choices"]]
+    assert "hermes" in backend_values
+    assert result["backend"] == "hermes"
+    assert result["model"] == "hermes-agent"
+
+
+def test_internal_ui_handler_attack_paths_collects_multiple_nmap_and_va_files(monkeypatch):
+    handler = _FlowHarness()
+    prompt_responses = iter([
+        "attack-paths",
+        "yes",
+        "no",
+        "yes",
+        "no",
+    ])
+    path_responses = iter([
+        "/tmp/nmap1.xml",
+        "/tmp/nmap2.xml",
+        "/tmp/va1.csv",
+    ])
+
+    def fake_prompt_for_choice(**kwargs):
+        return next(prompt_responses)
+
+    def fake_get_file_path(prompt, check_exists, **kwargs):
+        return next(path_responses)
+
+    monkeypatch.setattr(handler, "prompt_for_choice", fake_prompt_for_choice)
+    monkeypatch.setattr(handler, "get_file_path", fake_get_file_path)
+    monkeypatch.setattr(handler, "get_output_filename", lambda prompt="": "attack_paths.md")
+    monkeypatch.setattr("handlers.user_flow_mixin.get_network_interfaces", lambda: ["eth0"])
+    monkeypatch.setattr("handlers.user_flow_mixin.NetworkHandler._is_interface_active", lambda self, interface: True)
+
+    result = handler.internal_ui_handler()
+
+    assert result["action"] == "attack-paths"
+    assert result["nmap_files"] == ["/tmp/nmap1.xml", "/tmp/nmap2.xml"]
+    assert result["va_files"] == ["/tmp/va1.csv"]
+    assert result["output"] == "attack_paths.md"

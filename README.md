@@ -1,6 +1,6 @@
-# Pyth0n-P3nt3st-Scripts
+# En3L
 
-Python automation for common penetration-testing workflows:
+En3L is an agentic penetration-testing framework with Hermes-backed orchestration, monitored AI runtime telemetry, and Python automation for common security workflows:
 
 - Internal network host discovery and resumable scans
 - Vulnerability-analysis reporting for Nessus and Rapid7 exports

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
+
 from .password_constants import PASSWORD_OUTPUT_EXTENSION
 
 COMMON_PASSWORD_HEADER = "----------------- Common Password ---------------------------------"
@@ -13,7 +15,7 @@ COMMON_PASSWORD_FOOTER = "------------------------------------------------------
 def build_password_output_path(
     save_dir: str,
     output_basename: str,
-    name_generator: callable,
+    name_generator: Callable[..., str],
 ) -> str:
     """Build a generated output path in *save_dir* using the framework naming helper."""
     try:

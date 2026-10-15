@@ -19,7 +19,6 @@ from ldap3.utils.conv import escape_filter_chars
 
 from handlers.messages import DisplayHandler
 
-
 # [Fix] Default base DN previously hardcoded inline across every function.
 # Import the centralised constant instead of repeating the literal.
 DEFAULT_BASE_DN = "DC=nepg,DC=local"

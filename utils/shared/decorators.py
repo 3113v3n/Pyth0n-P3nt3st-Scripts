@@ -1,6 +1,8 @@
 import time
 from functools import wraps
+
 from .loader import Loader
+
 # from loader import Loader
 
 
@@ -17,8 +19,8 @@ def _emit_runtime_message(message: str) -> None:
 class CustomDecorators:
     """Calculate the time taken to execute a function"""
 
-    total_time = 0
-    last_execution_time = 0
+    total_time: float = 0
+    last_execution_time: float = 0
     _loader_active = False
 
     @staticmethod

@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import re
+import time
 import xml.etree.ElementTree as ET
 
 
@@ -148,10 +149,51 @@ def decode_base64_if_interesting(
     return None
 
 
+def _parse_jwt_claims(text: str) -> dict | None:
+    """Try to decode a JWT payload. Returns the claims dict or None."""
+    stripped = str(text or "").strip()
+    # Handle "Bearer <jwt>" or bare JWT
+    for candidate in (stripped, stripped.split()[-1] if stripped.split() else ""):
+        if not candidate.startswith("eyJ"):
+            continue
+        parts = candidate.split(".")
+        if len(parts) != 3:
+            continue
+        try:
+            padded = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+            payload = json.loads(base64.b64decode(padded, validate=False).decode("utf-8", errors="ignore"))
+            if isinstance(payload, dict):
+                return payload
+        except Exception:
+            continue
+    return None
+
+
 def build_base64_entry(rel_file: str, encoded_token: str, decoded_text: str, decoded_format: str) -> dict:
-    return {
+    entry: dict = {
         "file": rel_file,
         "format": decoded_format or "text",
         "encoded": encoded_token,
         "decoded": decoded_text,
     }
+    # Dynamic: detect JWTs and annotate with expiry metadata
+    claims = _parse_jwt_claims(decoded_text)
+    if claims:
+        exp = claims.get("exp")
+        iss = claims.get("iss")
+        entry["jwt_detected"] = True
+        entry["jwt_claims_preview"] = {k: v for k, v in claims.items() if k in ("iss", "sub", "aud", "exp", "iat", "jti")}
+        if exp:
+            remaining_days = int((exp - time.time()) / 86400)
+            entry["jwt_exp_epoch"] = exp
+            entry["jwt_exp_remaining_days"] = remaining_days
+            if remaining_days > 365:
+                entry["jwt_long_lived"] = True
+                entry["jwt_warning"] = (
+                    f"Long-lived JWT — expires in ~{remaining_days} days "
+                    f"({'~' + str(remaining_days // 365) + ' year(s)'}). "
+                    f"Hardcoded long-lived tokens pose a persistent credential exposure risk."
+                )
+        if iss:
+            entry["jwt_issuer"] = str(iss)
+    return entry

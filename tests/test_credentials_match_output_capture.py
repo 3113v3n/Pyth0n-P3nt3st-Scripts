@@ -1,5 +1,3 @@
-from pathlib import Path
-
 from handlers.messages import DisplayHandler
 from handlers.screen import ScreenHandler
 from utils.internal import credentials_match

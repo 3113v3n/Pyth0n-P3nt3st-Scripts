@@ -6,7 +6,6 @@ startup before they are actually needed.
 
 from importlib import import_module
 
-
 _EXPORTS = {
     "AssessmentError": (".errors", "AssessmentError"),
     "Bcolors": (".colors", "Bcolors"),
@@ -14,6 +13,10 @@ _EXPORTS = {
     "Config": (".config", "Config"),
     "DomainError": (".errors", "DomainError"),
     "ProgressBar": (".progress_bar", "ProgressBar"),
+    "AIRuntimeMonitor": (".ai_runtime_monitor", "AIRuntimeMonitor"),
+    "DecisionEngine": (".decision_engine", "DecisionEngine"),
+    "EvidenceStore": (".evidence_store", "EvidenceStore"),
+    "En3LAgent": (".en3l_agent", "En3LAgent"),
     "MissingRequiredFileError": (".errors", "MissingRequiredFileError"),
     "ModuleArgumentError": (".errors", "ModuleArgumentError"),
     "PentestFrameworkError": (".errors", "PentestFrameworkError"),
@@ -22,6 +25,7 @@ _EXPORTS = {
     "Loader": (".loader", "Loader"),
     "VAConfigs": (".configurations.va_configs", "VAConfigs"),
     "CustomDecorators": (".decorators", "CustomDecorators"),
+    "HermesBridge": (".hermes_bridge", "HermesBridge"),
 }
 
 __all__ = list(_EXPORTS)

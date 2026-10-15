@@ -82,14 +82,14 @@ def build_android_obfuscated_maps(
             resource_id = parse_resource_id(node.attrib.get("id", ""))
             if not name or resource_id is None:
                 continue
-            value = string_values.get(name)
-            if not value:
+            string_value = string_values.get(name)
+            if not string_value:
                 continue
             resource_map[resource_id] = {
                 "id": resource_id,
                 "hex": f"0x{resource_id:08x}",
                 "name": name,
-                "value": value,
+                "value": string_value,
                 "source": string_sources.get(name, safe_relpath(public_file, root)),
             }
 
@@ -105,14 +105,14 @@ def build_android_obfuscated_maps(
                     resource_id = parse_resource_id(match.group(2))
                     if resource_id is None or resource_id in resource_map:
                         continue
-                    value = string_values.get(symbol)
-                    if not value:
+                    string_value = string_values.get(symbol)
+                    if not string_value:
                         continue
                     resource_map[resource_id] = {
                         "id": resource_id,
                         "hex": f"0x{resource_id:08x}",
                         "name": symbol,
-                        "value": value,
+                        "value": string_value,
                         "source": string_sources.get(symbol, safe_relpath(symbol_file, root)),
                     }
 

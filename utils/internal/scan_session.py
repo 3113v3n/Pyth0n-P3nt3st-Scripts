@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import time
 import uuid
-import ipaddress
 from pathlib import Path
 from typing import Any
 

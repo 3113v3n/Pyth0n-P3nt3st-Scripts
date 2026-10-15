@@ -13,8 +13,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from utils.shared.commands import Commands
-from .tooling import available_name
 
+from .tooling import available_name
 
 NMAP_BIN = "nmap"
 

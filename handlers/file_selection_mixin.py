@@ -35,7 +35,7 @@ class FileSelectionMixin:
         # Always reset discovered files for this selection request.
         self.files = []
         self.find_files(dir_to_search)
-        self.files = self._get_filtered_files(**kwargs)
+        self.files = self._get_filtered_files(**kwargs) or []
 
         if not self.files:
             return None
@@ -45,7 +45,7 @@ class FileSelectionMixin:
 
         return self._handle_analysis(**kwargs)
 
-    def _get_filtered_files(self, **kwargs) -> list:
+    def _get_filtered_files(self, **kwargs) -> list | None:
         """Get filtered files based on selection mode flags."""
         file_collection = self._get_file_collections()
 

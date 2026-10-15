@@ -28,6 +28,11 @@ class ProgressBar(Validator):
         self.interrupted = False
         self.recent_live: deque[str] = deque(maxlen=18)
         self.recent_unresponsive: deque[str] = deque(maxlen=18)
+        self.token_usage = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+        }
         self._lock = threading.Lock()
 
     def configure(self, *, mode: str, subnet: str, interface: str) -> None:
@@ -46,6 +51,11 @@ class ProgressBar(Validator):
             self.unresponsive_hosts.clear()
             self.recent_live.clear()
             self.recent_unresponsive.clear()
+            self.token_usage = {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+            }
 
     def set_total_hosts(self, total: int) -> None:
         with self._lock:
@@ -54,6 +64,24 @@ class ProgressBar(Validator):
     def set_status_message(self, message: str) -> None:
         with self._lock:
             self.status_message = str(message or "")
+
+    def set_token_usage(self, input_tokens: int = 0, output_tokens: int = 0) -> None:
+        with self._lock:
+            self.token_usage["input_tokens"] = max(0, int(input_tokens or 0))
+            self.token_usage["output_tokens"] = max(0, int(output_tokens or 0))
+            self.token_usage["total_tokens"] = (
+                self.token_usage["input_tokens"] + self.token_usage["output_tokens"]
+            )
+
+    def attach_ai_usage(self, ai_client: Any | None) -> None:
+        if ai_client is None or not hasattr(ai_client, "get_token_usage_snapshot"):
+            self.set_token_usage(0, 0)
+            return
+        usage = ai_client.get_token_usage_snapshot()
+        self.set_token_usage(
+            input_tokens=int(usage.get("input_tokens", 0) or 0),
+            output_tokens=int(usage.get("output_tokens", 0) or 0),
+        )
 
     def mark_finished(self, *, interrupted: bool = False) -> None:
         with self._lock:
@@ -124,6 +152,7 @@ class ProgressBar(Validator):
                 "unresponsive_count": len(self.unresponsive_hosts),
                 "recent_live": list(self.recent_live),
                 "recent_unresponsive": list(self.recent_unresponsive),
+                "token_usage": dict(self.token_usage),
                 "progress_ratio": progress_ratio,
                 "elapsed_seconds": elapsed,
                 "finished": self.finished,

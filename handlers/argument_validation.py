@@ -18,8 +18,19 @@ def require_regular_file(path: str, label: str) -> Path:
 
 
 def normalize_domain(raw_domain: str) -> str:
-    """Strip URL scheme/trailing slash from a user-provided domain argument."""
-    return str(raw_domain).replace("https://", "").replace("http://", "").strip("/")
+    """Strip a leading URL scheme and surrounding slashes from a domain argument.
+
+    Only a *leading* scheme is removed. The previous implementation used a
+    global ``str.replace()``, so a domain that merely contained the substring
+    (e.g. ``httpbin.org``) was silently corrupted.
+    """
+    text = str(raw_domain or "").strip()
+    lowered = text.lower()
+    for scheme in ("https://", "http://"):
+        if lowered.startswith(scheme):
+            text = text[len(scheme):]
+            break
+    return text.strip().strip("/")
 
 
 def parse_phase_selection(

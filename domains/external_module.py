@@ -33,6 +33,10 @@ class ExternalAssessment(DisplayHandler):
         # [AI] PentestFramework.initialize_classes() injects the shared instance.
         self.ai = None
 
+    def get_scan_progress_snapshot(self) -> dict:
+        """Live snapshot for ScreenHandler.show_progress_viewer while run() executes."""
+        return self.pipeline.get_progress_snapshot()
+
     def initialize_variables(self, variables: dict) -> None:
         """Populate runtime state from the user/CLI handler payload.
 
@@ -77,6 +81,16 @@ class ExternalAssessment(DisplayHandler):
         )
 
         ai_summary = self._maybe_ai_summary(results)
+        if self.ai and getattr(self.ai, "enabled", False) and hasattr(self.ai, "record_module_artifact"):
+            self.ai.record_module_artifact(
+                module="external",
+                artifact={
+                    "target_domain": self.target_domain,
+                    "phases": list(self.phases),
+                    "phase_results": results,
+                },
+                workspace=str(run_dir),
+            )
         run_policy = results.get("_run_policy") if isinstance(results, dict) else None
         report_path = self.reporter.write(
             target_domain=self.target_domain,
@@ -100,6 +114,7 @@ class ExternalAssessment(DisplayHandler):
     def _maybe_ai_summary(self, phase_results: dict) -> str | None:
         if not (self.ai and getattr(self.ai, "enabled", False)):
             return None
+        self.pipeline.set_status_message("Generating AI summary of external findings...")
         try:
             return self.ai.analyze_external_findings(self.target_domain, phase_results)
         except Exception as error:

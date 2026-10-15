@@ -26,7 +26,7 @@ def dedupe_findings(findings: Iterable[Finding]) -> list[Finding]:
 
 
 
-def build_severity_score(constants, findings: list[Finding]) -> dict:
+def build_severity_score(constants, findings: list[Finding], control_findings: list[Finding] | None = None) -> dict:
     severity_counts: dict[str, int] = {key: 0 for key in constants.SEVERITY_WEIGHTS}
     weighted_total = 0
 
@@ -37,16 +37,35 @@ def build_severity_score(constants, findings: list[Finding]) -> dict:
         severity_counts[sev] += 1
         weighted_total += constants._severity_weight(sev)
 
-    risk_score = min(100, int(round(weighted_total * 2.5)))
-    security_posture_score = max(0, 100 - risk_score)
+    # Per-category capping: each category contributes at most 15 weight units to prevent
+    # noisy high-count categories (e.g. cleartext URLs from library docs) from saturating
+    # the score. We calculate both raw and capped totals for transparency.
+    _category_cap = 15
+    category_raw: dict[str, int] = {}
+    for finding in findings:
+        cat = finding.category
+        sev = finding.severity.lower()
+        if sev not in constants.SEVERITY_WEIGHTS:
+            sev = "info"
+        category_raw[cat] = category_raw.get(cat, 0) + constants._severity_weight(sev)
+    capped_total = sum(min(v, _category_cap) for v in category_raw.values())
 
-    if risk_score >= 85:
+    # Normalize the capped severity total onto a 0-100 scale without letting a
+    # small number of findings jump immediately into the medium/high bands.
+    risk_score = min(100, int(round(capped_total * 2.5)))
+
+    # Controls credit: recognized security controls reduce risk score (max 25 pts).
+    controls = control_findings or []
+    control_score = min(25, len(controls))
+    security_posture_score = min(100, max(0, 100 - risk_score + control_score))
+
+    if risk_score >= 80:
         risk_band = "critical"
-    elif risk_score >= 65:
+    elif risk_score >= 60:
         risk_band = "high"
-    elif risk_score >= 40:
+    elif risk_score >= 35:
         risk_band = "medium"
-    elif risk_score >= 20:
+    elif risk_score >= 15:
         risk_band = "low"
     else:
         risk_band = "informational"
@@ -56,5 +75,8 @@ def build_severity_score(constants, findings: list[Finding]) -> dict:
         "security_posture_score": security_posture_score,
         "risk_band": risk_band,
         "weighted_total": weighted_total,
+        "capped_total": capped_total,
+        "controls_credit": control_score,
         "severity_breakdown": severity_counts,
+        "category_scores": {k: min(v, _category_cap) for k, v in sorted(category_raw.items(), key=lambda x: -x[1])},
     }

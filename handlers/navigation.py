@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 
-
 BACK_COMMANDS = {"b", "back"}
 MAIN_MENU_COMMANDS = {"m", "main", "main menu", "main-menu", "menu", "home"}
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")

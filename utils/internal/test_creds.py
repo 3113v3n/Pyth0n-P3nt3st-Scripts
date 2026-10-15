@@ -11,11 +11,14 @@ Bug fix applied:
 import os
 import shutil
 import subprocess
+import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
 from handlers.messages import DisplayHandler
+
 from ..shared import Commands
 from ..shared.colors import Bcolors
 from .password_output import parse_credentials_from_output
@@ -55,6 +58,53 @@ class CredentialsUtil(Bcolors):
         self.run_command = Commands()
         self._nxc_schema_mismatch_seen = False
         self._nxc_env: dict[str, str] | None = None
+
+        self._progress_lock = threading.Lock()
+        self._progress: dict = {
+            "status_message": "Preparing credential test...",
+            "processed": 0,
+            "total": 0,
+            "started_at": 0.0,
+        }
+
+    def _reset_scan_progress(self) -> None:
+        with self._progress_lock:
+            self._progress.update({
+                "status_message": "Preparing credential test...",
+                "processed": 0,
+                "total": 0,
+                "started_at": time.monotonic(),
+            })
+
+    def _set_scan_status(self, message: str) -> None:
+        with self._progress_lock:
+            self._progress["status_message"] = str(message or "")
+
+    def _set_scan_total(self, total: int) -> None:
+        with self._progress_lock:
+            self._progress["total"] = max(0, int(total or 0))
+            self._progress["processed"] = 0
+
+    def _increment_scan_progress(self) -> None:
+        with self._progress_lock:
+            self._progress["processed"] += 1
+
+    def get_scan_progress_snapshot(self) -> dict:
+        """Live snapshot for ScreenHandler.show_progress_viewer while test_credentials runs."""
+        with self._progress_lock:
+            snapshot = dict(self._progress)
+        total = snapshot["total"]
+        processed = snapshot["processed"]
+        progress_ratio = (processed / total) if total else 0.0
+        elapsed = max(0.0, time.monotonic() - snapshot["started_at"]) if snapshot["started_at"] else 0.0
+        return {
+            "status_message": snapshot["status_message"],
+            "progress_ratio": progress_ratio,
+            "total_scanned": processed,
+            "total_hosts": total,
+            "elapsed_seconds": elapsed,
+            "token_usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        }
 
     @staticmethod
     def _open_private_output(path: str, append: bool = True):
@@ -101,12 +151,16 @@ class CredentialsUtil(Bcolors):
             passlist:    Path to the username:password file.
             save_dir:    Directory to write the full credential test log.
         """
+        self._reset_scan_progress()
         self.target = target
         self.domain = domain
         self.output_file = output_file
         self.creds_file = passlist
         self._nxc_schema_mismatch_seen = False
         self._nxc_env = self._build_nxc_env(save_dir)
+        # Reset per-run dedupe state. Previously this persisted across calls, so
+        # a second run skipped every account already tried in the first run.
+        self.tested_accounts = {}
 
         user_pass_list = self.split_pass_file()
         date = datetime.now().strftime("%d-%m-%Y-%H:%M:%S")
@@ -123,13 +177,17 @@ class CredentialsUtil(Bcolors):
             DisplayHandler._emit_message("[-] No valid credentials found to test.")
             return
 
+        self._set_scan_total(len(user_pass_list))
         for username, password in user_pass_list.items():
             if self._nxc_schema_mismatch_seen:
                 break
             if username in self.tested_accounts:
+                self._increment_scan_progress()
                 continue
+            self._set_scan_status(f"Testing credentials for {username}@{self.target}...")
             self.run_nxc(username, password, self.domain, save_dir)
             self.tested_accounts[username] = True
+            self._increment_scan_progress()
 
         if self._nxc_schema_mismatch_seen:
             DisplayHandler._emit_message(
@@ -305,7 +363,7 @@ class CredentialsUtil(Bcolors):
         dec_color_start: str,
         color_end: str,
         txt_color_start: str,
-        handle_string_replace: callable,
+        handle_string_replace: Callable[..., object],
     ) -> str:
         """Wrap the decorator and matching status text in ANSI color codes.
 

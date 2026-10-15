@@ -1,8 +1,8 @@
 import sys
+from argparse import Action, ArgumentParser
+
 from utils.shared.colors import Bcolors
 from utils.shared.config import Config
-
-from argparse import ArgumentParser, Action
 
 
 class CustomArgumentParser(ArgumentParser):

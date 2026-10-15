@@ -56,7 +56,7 @@ class InteractionHandler:
     def main(self):
         """Main Program"""
         parser = CustomArgumentParser(
-            description="Pentest Framework: A modular penetration testing tool",
+            description="En3L: agentic penetration-testing framework with Hermes-backed orchestration",
             add_help=False,
             formatter_class=RawTextHelpFormatter
         )  #
@@ -250,6 +250,36 @@ class InteractionHandler:
                 "and 'aggressive' adds broader inferred tags."
             ),
         )
+        parser.add_argument(
+            "--validation-mode",
+            choices=["static", "dynamic", "both"],
+            default="static",
+            help="Mobile validation mode: static only, dynamic only, or both (dynamic uses a connected Android device).",
+        )
+        parser.add_argument(
+            "--device-target",
+            type=str,
+            default="",
+            help="Optional Android device target for dynamic validation (serial or host:port, e.g. 172.16.10.12:5555).",
+        )
+        parser.add_argument(
+            "--package-name",
+            type=str,
+            default="",
+            help="Optional installed Android package name override for dynamic validation.",
+        )
+        parser.add_argument(
+            "--auth-flow-file",
+            type=str,
+            default="",
+            help="Optional JSON file describing authenticated runtime automation steps for device-backed validation.",
+        )
+        parser.add_argument(
+            "--mitm-proxy-file",
+            type=str,
+            default="",
+            help="Optional JSON file describing a proxy-backed MITM/TLS validation workflow.",
+        )
 
     @staticmethod
     def _add_va_arguments(subparsers):
@@ -348,9 +378,9 @@ class InteractionHandler:
         parser.add_argument(
             "-a",
             "--action",
-            choices=["scan", "resume"],
+            choices=["scan", "resume", "attack-paths"],
             required=True,
-            help="Mode of the internal PT (scan | resume)",
+            help="Mode of the internal PT (scan | resume | attack-paths)",
         )
         # Keep parser import-light by querying interfaces directly from netifaces.
         interface_choices = []
@@ -417,6 +447,22 @@ class InteractionHandler:
                 "(0-32). Not required for normal metadata-backed resume."
             ),
         )
+        mode_group.add_argument(
+            "--nmap",
+            nargs="+",
+            help=(
+                "One or more Nmap result files for attack-path analysis. "
+                "Use with -a attack-paths."
+            ),
+        )
+        mode_group.add_argument(
+            "--va",
+            nargs="+",
+            help=(
+                "Optional VA scan/report files to correlate with Nmap findings during "
+                "attack-path analysis. Use with -a attack-paths."
+            ),
+        )
 
     # Handlers for each module
 
@@ -431,6 +477,11 @@ class InteractionHandler:
         scan_mode = args.scan_mode
         taxonomy = args.taxonomy
         taxonomy_profile = args.taxonomy_profile
+        validation_mode = args.validation_mode
+        device_target = str(getattr(args, "device_target", "") or "").strip()
+        package_name = str(getattr(args, "package_name", "") or "").strip()
+        auth_flow_file = str(getattr(args, "auth_flow_file", "") or "").strip()
+        mitm_proxy_file = str(getattr(args, "mitm_proxy_file", "") or "").strip()
 
         # CLI behavior: if directory is provided, scan all APK/IPA files by default.
         if self.validator.check_folder_exists(path):
@@ -465,6 +516,11 @@ class InteractionHandler:
                     "scan_mode": "single",
                     "taxonomy": taxonomy,
                     "taxonomy_profile": taxonomy_profile,
+                    "validation_mode": validation_mode,
+                    "device_target": device_target,
+                    "package_name": package_name,
+                    "auth_flow_file": auth_flow_file,
+                    "mitm_proxy_file": mitm_proxy_file,
                     "full_path": app["full_path"],
                     "filename": app["filename"],
                 }
@@ -478,6 +534,11 @@ class InteractionHandler:
                 "scan_mode": "all",
                 "taxonomy": taxonomy,
                 "taxonomy_profile": taxonomy_profile,
+                "validation_mode": validation_mode,
+                "device_target": device_target,
+                "package_name": package_name,
+                "auth_flow_file": auth_flow_file,
+                "mitm_proxy_file": mitm_proxy_file,
                 "source_path": path,
                 "applications": applications,
             }
@@ -498,6 +559,11 @@ class InteractionHandler:
             "scan_mode": "single",
             "taxonomy": taxonomy,
             "taxonomy_profile": taxonomy_profile,
+            "validation_mode": validation_mode,
+            "device_target": device_target,
+            "package_name": package_name,
+            "auth_flow_file": auth_flow_file,
+            "mitm_proxy_file": mitm_proxy_file,
             "full_path": path,
             "filename": os.path.basename(path),
         }
@@ -622,6 +688,37 @@ class InteractionHandler:
         """Handle Internal PT arguments"""
         action = args.action
         interface = args.interface
+        if action == "attack-paths":
+            nmap_files = list(getattr(args, "nmap", []) or [])
+            va_files = list(getattr(args, "va", []) or [])
+            output = getattr(args, "output", None) or "internal_attack_paths.md"
+
+            if not nmap_files:
+                raise ValueError("For attack-paths mode, --nmap is required")
+
+            for nmap_file in nmap_files:
+                if not self.validator.isfile_and_exists(nmap_file):
+                    raise ValueError(f"File {nmap_file} does not exist")
+
+            for va_file in va_files:
+                if not self.validator.isfile_and_exists(va_file):
+                    raise ValueError(f"File {va_file} does not exist")
+
+            self._emit_status(
+                f"Running Internal Attack-Path Analysis with {len(nmap_files)} Nmap file(s)"
+            )
+            if va_files:
+                self._emit_status(
+                    f"Correlating against {len(va_files)} VA file(s) for higher-confidence prioritization"
+                )
+
+            return {
+                "module": module,
+                "action": action,
+                "nmap_files": nmap_files,
+                "va_files": va_files,
+                "output": output,
+            }
         if action == "scan":
             # scan network
             ip_cidr = args.ip

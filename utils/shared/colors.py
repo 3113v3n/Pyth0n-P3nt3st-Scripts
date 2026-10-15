@@ -1,7 +1,6 @@
 import os
 import sys
 
-
 _TERM = os.environ.get("TERM", "")
 _FORCE_COLOR = os.environ.get("FORCE_COLOR", "").strip() not in {"", "0", "false", "False"}
 _COLOR_ENABLED = (

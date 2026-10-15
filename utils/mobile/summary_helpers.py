@@ -19,6 +19,7 @@ def build_reports_map(
     risk_file: Path,
     control_file: Path,
     taxonomy_file: Path,
+    dynamic_validation_file: Path | None = None,
     url_count: int,
     ip_count: int,
     hardcoded_count: int,
@@ -28,6 +29,7 @@ def build_reports_map(
     risk_count: int,
     control_count: int,
     taxonomy_tagged_count: int,
+    dynamic_validation_status: str = "",
 ) -> dict[str, str]:
     reports = {}
     if url_count:
@@ -48,6 +50,8 @@ def build_reports_map(
         reports["integrity_controls"] = str(control_file)
     if taxonomy_tagged_count:
         reports["masvs_mastg"] = str(taxonomy_file)
+    if dynamic_validation_status == "validated" and dynamic_validation_file is not None:
+        reports["dynamic_validation"] = str(dynamic_validation_file)
     return reports
 
 
@@ -56,12 +60,12 @@ def summarize_findings(
     combined_risk_findings: list[Finding],
     control_findings: list[Finding],
 ) -> tuple[list[str], list[str]]:
-    risk_counter = {}
+    risk_counter: dict[str, int] = {}
     for finding in combined_risk_findings:
         key = f"{finding.title} ({finding.severity})"
         risk_counter[key] = risk_counter.get(key, 0) + 1
 
-    control_counter = {}
+    control_counter: dict[str, int] = {}
     for finding in control_findings:
         key = f"{finding.title}"
         control_counter[key] = control_counter.get(key, 0) + 1

@@ -1,5 +1,6 @@
-from ..colors import Bcolors
 import re
+
+from ..colors import Bcolors
 
 
 class VAConfigs:

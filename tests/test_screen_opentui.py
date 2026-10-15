@@ -69,6 +69,32 @@ def test_output_transcript_retains_long_histories_for_tui_viewers():
     assert "line 449" in transcript
 
 
+def test_peek_output_transcript_returns_tail_without_consuming_history():
+    ScreenHandler.clear_output_transcript()
+    try:
+        for index in range(4):
+            ScreenHandler.note_output_rendered(f"line {index}")
+        tail = ScreenHandler.peek_output_transcript(limit=2)
+        transcript = ScreenHandler.consume_output_transcript()
+    finally:
+        ScreenHandler.clear_output_transcript()
+
+    assert tail == ["line 2", "line 3"]
+    assert "line 0" in transcript
+    assert "line 3" in transcript
+
+
+def test_note_output_rendered_preserves_leading_indentation():
+    ScreenHandler.clear_output_transcript()
+    try:
+        ScreenHandler.note_output_rendered("  - output_directory/External/report.md")
+        tail = ScreenHandler.peek_output_transcript(limit=1)
+    finally:
+        ScreenHandler.clear_output_transcript()
+
+    assert tail == ["  - output_directory/External/report.md"]
+
+
 def test_create_menu_selection_uses_uppercase_labels_for_plain_options(monkeypatch):
     import handlers.screen as screen_module
 

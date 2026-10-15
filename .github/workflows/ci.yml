@@ -26,26 +26,31 @@ jobs:
         run: |
           .venv/bin/python -m pip install --upgrade pip setuptools wheel
           .venv/bin/python -m pip install -r requirements.txt
-          .venv/bin/python -m pip install pytest ruff
+          .venv/bin/python -m pip install pytest pytest-cov ruff mypy
 
       - name: Compile Python sources
         run: .venv/bin/python -m compileall -q .
 
-      - name: Run focused Ruff checks
-        run: |
-          .venv/bin/ruff check \
-            handlers/file_selection_mixin.py \
-            handlers/argument_validation.py \
-            handlers/framework_assessment_mixin.py \
-            handlers/opentui_menu.py \
-            handlers/interaction.py \
-            handlers/screen.py \
-            domains/password_module.py \
-            domains/vulnerability_module.py \
-            handlers/user_flow_mixin.py \
-            handlers/user_handler.py \
-            utils/shared/errors.py \
-            tests
+      - name: Ruff (lint + import order)
+        run: .venv/bin/ruff check agent domains handlers utils scripts tests main.py
 
-      - name: Run test suite
-        run: .venv/bin/python -m pytest -q
+      - name: Mypy (type check)
+        # The mixin layer is duck-typed, so the `attr-defined` error code is
+        # disabled in pyproject.toml. With that baseline the suite is clean;
+        # re-enable it once the host-interface Protocols exist.
+        run: .venv/bin/python -m mypy
+
+      - name: Run test suite with coverage
+        run: |
+          .venv/bin/python -m pytest -q \
+            --cov=agent --cov=domains --cov=handlers --cov=utils \
+            --cov-report=term-missing \
+            --cov-report=xml
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+          if-no-files-found: warn

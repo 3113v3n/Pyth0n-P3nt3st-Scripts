@@ -6,7 +6,6 @@ import os
 import shutil
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TOOLS_BIN = PROJECT_ROOT / "tools" / "bin"
 MACPORTS_BIN_DIRS = ("/opt/local/bin", "/opt/local/sbin")

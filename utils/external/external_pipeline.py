@@ -10,6 +10,8 @@ domain class, the report writer, the AI assistant) read the same shape.
 from __future__ import annotations
 
 import json
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -50,6 +52,49 @@ class ExternalPipeline(DisplayHandler):
         self._takeover = TakeoverChecker()
         self._urls = UrlCollector()
         self._vulns = VulnerabilityScanner()
+
+        self._progress_lock = threading.Lock()
+        self._progress: dict = {
+            "status_message": "Preparing external assessment...",
+            "phase_index": 0,
+            "phase_total": 0,
+            "started_at": 0.0,
+        }
+
+    def _reset_progress(self, *, phase_total: int) -> None:
+        with self._progress_lock:
+            self._progress.update({
+                "status_message": "Preparing external assessment...",
+                "phase_index": 0,
+                "phase_total": phase_total,
+                "started_at": time.monotonic(),
+            })
+
+    def _set_phase_progress(self, phase: str, index: int) -> None:
+        with self._progress_lock:
+            self._progress["phase_index"] = index
+            self._progress["status_message"] = f"Running phase: {phase}"
+
+    def set_status_message(self, message: str) -> None:
+        with self._progress_lock:
+            self._progress["status_message"] = str(message or "")
+
+    def get_progress_snapshot(self) -> dict:
+        """Live snapshot for ScreenHandler.show_progress_viewer while the pipeline runs."""
+        with self._progress_lock:
+            snapshot = dict(self._progress)
+        total = snapshot["phase_total"]
+        index = snapshot["phase_index"]
+        progress_ratio = (index / total) if total else 0.0
+        elapsed = max(0.0, time.monotonic() - snapshot["started_at"]) if snapshot["started_at"] else 0.0
+        return {
+            "status_message": snapshot["status_message"],
+            "progress_ratio": progress_ratio,
+            "total_scanned": index,
+            "total_hosts": total,
+            "elapsed_seconds": elapsed,
+            "token_usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        }
 
     def run(
         self,
@@ -132,12 +177,14 @@ class ExternalPipeline(DisplayHandler):
             ),
         }
 
+        self._reset_progress(phase_total=len(effective_phases))
         try:
-            for phase in effective_phases:
+            for index, phase in enumerate(effective_phases, 1):
                 handler = dispatch.get(phase)
                 if handler is None:
                     self.print_warning_message(f"Unknown phase '{phase}' — skipping.")
                     continue
+                self._set_phase_progress(phase, index)
                 self.print_info_message(f"Running phase: {phase}")
                 results[phase] = handler(target_domain, run_dir, results)
                 self._print_phase_summary(phase, results[phase])

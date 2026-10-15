@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -58,10 +59,21 @@ def scan_android_manifest(
         if target_sdk.isdigit() and int(target_sdk) < 31:
             risks.append(Finding("platform_hardening", "Manifest Target SDK Is Outdated", "medium", rel, f"targetSdkVersion={target_sdk}"))
 
-    for permission in manifest_xml.findall("uses-permission"):
-        name = attr(permission, "name")
+    for permission_node in manifest_xml.findall("uses-permission"):
+        name = attr(permission_node, "name")
         if name in constants.DANGEROUS_ANDROID_PERMISSIONS:
-            risks.append(Finding("permission_model", "Sensitive Permission Requested", "low", rel, name))
+            severity = getattr(constants, "PERMISSION_SEVERITY_OVERRIDES", {}).get(name, "low")
+            risks.append(Finding("permission_model", "Sensitive Permission Requested", severity, rel, name))
+        deprecated = getattr(constants, "DEPRECATED_ANDROID_PERMISSIONS", {})
+        if name in deprecated:
+            _api_level, reason = deprecated[name]
+            risks.append(Finding(
+                "platform_hardening",
+                "Deprecated Permission Declared",
+                "low",
+                rel,
+                f"{name} — {reason}",
+            ))
 
     application_node = manifest_xml.find("application")
     if application_node is None:
@@ -100,6 +112,21 @@ def scan_android_manifest(
                 risks.append(Finding("network_security", "Network Security Config Trusts User-Added CAs", "medium", config_rel, 'certificates src="user"'))
             if "<pin-set" in config_text:
                 controls.append(Finding("pinning", "Certificate Pinset Declared in Network Security Config", "info", config_rel, "pin-set"))
+                # Dynamic: validate pin quality
+                pin_values = re.findall(r'<pin[^>]*>([^<]+)</pin>', config_text)
+                if len(pin_values) != len(set(pin_values)):
+                    risks.append(Finding(
+                        "pinning", "Duplicate Certificate Pin in Network Security Config", "medium",
+                        config_rel,
+                        f"Duplicate pin detected — reduces effective pin diversity. "
+                        f"Total pins: {len(pin_values)}, unique: {len(set(pin_values))}",
+                    ))
+                if len(set(pin_values)) == 1:
+                    risks.append(Finding(
+                        "pinning", "Single Pin Declared — No Backup Pin", "low",
+                        config_rel,
+                        "Only one unique pin declared. Certificate rotation will break the app.",
+                    ))
 
     component_tags = ("activity", "service", "receiver", "provider")
     for tag in component_tags:
@@ -116,6 +143,19 @@ def scan_android_manifest(
                 sev = "high" if not permission else "medium"
                 title = "Exported Component Without Permission" if not permission else "Exported Component"
                 risks.append(Finding("component_exposure", title, sev, rel, evidence))
+
+                # Dynamic: flag test/debug components left in production builds
+                test_keywords = getattr(constants, "TEST_COMPONENT_KEYWORDS", ())
+                comp_lower = comp_name.lower()
+                if any(kw in comp_lower for kw in test_keywords):
+                    risks.append(Finding(
+                        "component_exposure",
+                        "Test or Debug Component Exported in Production Build",
+                        "high",
+                        rel,
+                        f"{tag}={comp_name} — class name suggests a test/debug entry point "
+                        f"(package contains '{next(kw for kw in test_keywords if kw in comp_lower)}')",
+                    ))
 
             if tag == "activity":
                 task_affinity = attr(component, "taskAffinity")

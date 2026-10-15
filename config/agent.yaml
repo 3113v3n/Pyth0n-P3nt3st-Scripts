@@ -1,0 +1,156 @@
+# =============================================================================
+# En3L Pentest Agent — Centralized Configuration
+# =============================================================================
+# All AI backend, model, and autonomous-agent settings live here.
+# Override any value with the matching environment variable (see comments).
+#
+# CONFIG FILE PATHS  (all paths support ~ expansion)
+# ─────────────────────────────────────────────────────────────────────────────
+#   EN3L_AGENT_CONFIG        Path to this file (default: config/agent.yaml)
+#   EN3L_DOTENV              Path to .env file  (default: <project>/.env)
+#   CLAUDE_CREDENTIALS_FILE  Path to Claude OAuth creds
+#                              (default: ~/.claude/.credentials.json)
+#   CODEX_CONFIG_FILE        Path to Codex TOML config
+#                              (default: ~/.codex/config.toml)
+#   HERMES_HOME              Hermes runtime root dir
+#                              (default: ~/.hermes or .agents/hermes)
+#
+# BACKEND / MODEL OVERRIDES
+# ─────────────────────────────────────────────────────────────────────────────
+#   PENTEST_AI_BACKEND       Override the 'backend' key below
+#   PENTEST_AI_MODEL         Override the active backend's model
+#
+# PER-BACKEND API KEYS
+# ─────────────────────────────────────────────────────────────────────────────
+#   ANTHROPIC_API_KEY        Anthropic direct API key
+#   OPENAI_API_KEY           OpenAI / Azure OpenAI key
+#   AZURE_OPENAI_API_KEY     Azure OpenAI key (read by Codex fallback chain)
+#   DEEPSEEK_API_KEY         DeepSeek API key
+#   GEMINI_API_KEY           Google Gemini API key
+#   (Ollama and Hermes need no API key)
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# AI Backend
+# -----------------------------------------------------------------------------
+# Which AI provider to use for analysis and the autonomous agent loop.
+# Override with: PENTEST_AI_BACKEND=<value>
+#
+# Supported values:
+#   anthropic   — Claude (Opus, Sonnet, Haiku) via Anthropic API
+#   openai      — GPT-4o, GPT-4, GPT-3.5 via OpenAI API
+#   deepseek    — DeepSeek-V3, DeepSeek-R1 (OpenAI-compatible API)
+#   gemini      — Gemini 1.5 Pro/Flash via Google AI Studio
+#   ollama      — Any local model via Ollama (OpenAI-compatible, no key needed)
+#   hermes      — Route through local Hermes runtime (multi-provider proxy)
+# -----------------------------------------------------------------------------
+backend: anthropic
+
+# -----------------------------------------------------------------------------
+# Model Selection (per backend)
+# -----------------------------------------------------------------------------
+# Override with: PENTEST_AI_MODEL=<value>
+models:
+  anthropic: claude-opus-4-6        # claude-sonnet-4-6 | claude-haiku-4-5-20251001
+  openai:    gpt-4o                  # gpt-4-turbo | gpt-3.5-turbo
+  deepseek:  deepseek-chat           # deepseek-reasoner (R1)
+  gemini:    gemini-1.5-pro          # gemini-1.5-flash
+  ollama:    llama3.1                # mistral | codellama | phi3
+  hermes:    hermes-agent            # skill name for hermes runtime
+
+# -----------------------------------------------------------------------------
+# API Key Environment Variables (per backend)
+# -----------------------------------------------------------------------------
+# These are read from the environment — never put actual keys here.
+api_key_env:
+  anthropic: ANTHROPIC_API_KEY
+  openai:    OPENAI_API_KEY
+  deepseek:  DEEPSEEK_API_KEY
+  gemini:    GEMINI_API_KEY
+  ollama:    ""                      # No key required for local Ollama
+  hermes:    ""                      # Keys managed by Hermes runtime
+
+# -----------------------------------------------------------------------------
+# Custom Endpoints (for self-hosted / OpenAI-compatible endpoints)
+# -----------------------------------------------------------------------------
+endpoints:
+  ollama:   http://localhost:11434/v1
+  deepseek: https://api.deepseek.com
+  openai:   ""                       # empty = default OpenAI endpoint
+  # Any OpenAI-compatible endpoint (LM Studio, vLLM, OpenRouter):
+  # custom:  http://localhost:1234/v1
+
+# -----------------------------------------------------------------------------
+# Autonomous Agent Loop
+# -----------------------------------------------------------------------------
+agent:
+  # Maximum number of tool-use turns before forcing a final recommendation
+  max_steps: 20
+
+  # Whether the agent should automatically queue and run follow-up modules
+  # after completing each assessment (true = fully autonomous, false = suggest only)
+  # SECURITY: defaults to false — unattended scans that reach out to the network
+  # must be an explicit operator opt-in.
+  auto_dispatch: false
+
+  # Maximum chained dispatch depth (prevents runaway cascades)
+  max_dispatch_depth: 2
+
+  # Token budget per agent run (safety cap; 0 = unlimited)
+  max_tokens_per_run: 0
+
+  # Print each tool call and result to console as the agent works
+  verbose: true
+
+  # Where the agent stores cross-run memory (relative to workspace)
+  memory_dir: .agents/memory
+
+  # Persist a full run log to this subdirectory
+  runs_dir: .agents/runs
+
+# -----------------------------------------------------------------------------
+# Token / Cost Limits
+# -----------------------------------------------------------------------------
+limits:
+  # Maximum characters sent to the AI per request (truncates large inputs)
+  max_context_chars: 8000
+
+  # Maximum tokens in any single AI response
+  max_response_tokens: 4096
+
+# -----------------------------------------------------------------------------
+# Module Enablement
+# -----------------------------------------------------------------------------
+# Set a module to false to prevent the autonomous agent from selecting it.
+modules:
+  mobile:   true
+  internal: true
+  external: true
+  va:       true
+  password: true
+
+# -----------------------------------------------------------------------------
+# Analysis Profiles (used by domain-specific AI methods)
+# -----------------------------------------------------------------------------
+analysis:
+  # Mobile taxonomy profile: strict | balanced | aggressive
+  mobile_taxonomy_profile: balanced
+
+  # Include executive summary in VA reports
+  va_executive_summary: true
+
+  # Maximum passwords to send for pattern analysis
+  password_sample_limit: 50
+
+# -----------------------------------------------------------------------------
+# Output
+# -----------------------------------------------------------------------------
+output:
+  # Base directory for all scan results (relative to project root)
+  base_dir: output_directory
+
+  # Write the agent execution plan to this file after each run
+  plan_file: .agents/latest_run.json
+
+  # Log agent reasoning steps to file (empty = no log)
+  agent_log: .agents/agent_log.jsonl

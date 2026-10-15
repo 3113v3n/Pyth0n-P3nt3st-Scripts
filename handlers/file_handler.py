@@ -10,13 +10,16 @@ instead of an equivalent lambda, removing per-element object construction overhe
 Naming: do_analysis() → select_and_analyze_file(); flat_content → deduplicated_ips.
 """
 
-import os
 import errno
-from typing import Any, TextIO
-import pandas
+import ipaddress
+import os
+import shutil
 from datetime import datetime
 from pathlib import Path
-import shutil
+from typing import Any, TextIO
+
+import pandas
+
 from handlers.file_selection_mixin import FileSelectionMixin
 from handlers.messages import DisplayHandler
 from utils.shared import Validator
@@ -24,7 +27,6 @@ from utils.shared.text_formatting import (
     beautify_structured_text,
     prepare_text_for_write,
 )
-import ipaddress
 
 
 class FileHandler(FileSelectionMixin, Validator, DisplayHandler):
@@ -52,7 +54,7 @@ class FileHandler(FileSelectionMixin, Validator, DisplayHandler):
         self.files = []
         self.live_hosts_file = ""
         self.unresponsive_hosts_file = ""
-        self.existing_unresponsive_ips = set()
+        self.existing_unresponsive_ips: set[str] = set()
         self._csv_cache: dict[str, set[str]] = {}
         self._csv_cache_loaded: set[str] = set()
 
@@ -70,8 +72,9 @@ class FileHandler(FileSelectionMixin, Validator, DisplayHandler):
     @classmethod
     def reset_class_states(cls):
         """Deprecated — use reset_state() on the instance instead."""
-        cls.working_dir = os.getcwd()
-        cls.output_directory = f"{cls.working_dir}/output_directory"
+        working_dir = os.getcwd()
+        cls.working_dir = working_dir
+        cls.output_directory = f"{working_dir}/output_directory"
         cls.filepath = ""
         cls.files = []
         cls.live_hosts_file = ""
@@ -166,7 +169,8 @@ class FileHandler(FileSelectionMixin, Validator, DisplayHandler):
             "mobile": lambda: self.set_new_dir("Mobile"),
             "external": lambda: self.set_new_dir("External"),
             "password": lambda: self.set_new_dir("Password"),
-            "va": lambda: self.set_new_dir("Vulnerability-Assessment")
+            "va": lambda: self.set_new_dir("Vulnerability-Assessment"),
+            "agent": lambda: self.set_new_dir("Agent"),
         }
         dir_handler = handlers.get(domain)
         if dir_handler:
@@ -404,7 +408,7 @@ class FileHandler(FileSelectionMixin, Validator, DisplayHandler):
         return ext.lstrip(".")
 
     @staticmethod
-    def append_to_sheets(data_frame: object, file: str):
+    def append_to_sheets(data_frame: dict[str, Any], file: str):
         """Appends data to existing Workbook"""
         target_file = Path(file)
         FileHandler._assert_not_symlink(target_file)

@@ -1,10 +1,6 @@
 import re
 
-from .configurations import (
-    MobileConfigs,
-    ExternalConfigs,
-    VAConfigs,
-    InternalConfigs)
+from .configurations import ExternalConfigs, InternalConfigs, MobileConfigs, VAConfigs
 
 
 class Config(
@@ -41,7 +37,7 @@ This is a custom CLI tool for Penetration Testing.
 """
         self.EXTRA_HELPER_TEXT=f"""
     {self.color.OKCYAN}[internal]{self.color.ENDC} 
-        -a, --action                 ACTION             : Choose action to perform : scan, resume
+        -a, --action                 ACTION             : Choose action to perform : scan, resume, attack-paths
 
             <scan>
                 -o, --output         FILE               : Output file for scan results
@@ -49,6 +45,10 @@ This is a custom CLI tool for Penetration Testing.
             <resume>
                 -r, --resume_file    FILE               : File with unresponsive hosts
                 -m, --mask           MASK               : Legacy-only subnet mask when no saved scan metadata exists
+            <attack-paths>
+                --nmap               FILE [FILE..]      : One or more Nmap result files to analyze
+                --va                 FILE [FILE..]      : Optional VA scan/report files for correlation
+                -o, --output         FILE               : Output report filename
         -I, --interface              INTERFACE          : Required for scan; optional for metadata-backed resume
 
     {self.color.OKCYAN}[mobile]{self.color.ENDC}
@@ -115,6 +115,18 @@ This is a custom CLI tool for Penetration Testing.
         5.{self.color.WARNING}External:{self.color.ENDC}
                 main.py -M cli_args external -d example.com
                 main.py -M cli_args external -d example.com --phases recon,probe,vulns
+
+{self.color.BOLD}HERMES AGENT INTEGRATION:{self.color.ENDC}
+        This project can bridge to Hermes Agent for AI-assisted analysis and operator workflows.
+        Hermes home/config paths (local machine):
+            - config: ~/.hermes/config.yaml
+            - secrets: ~/.hermes/.env
+            - skills: ~/.hermes/skills/
+        Configure provider API keys in environment or Hermes secrets (do not commit secrets):
+            - ANTHROPIC_API_KEY
+            - OPENROUTER_API_KEY
+            - GOOGLE_API_KEY
+        Use local Hermes skills/config as runtime inputs only; keep repo templates secret-free.
 
  -h, --help  Show this custom help"""
         self.PROGRAM_HELPER_STRING = self.SUMMARY_HELPER_TEXT + self.EXTRA_HELPER_TEXT
@@ -209,6 +221,7 @@ This is a custom CLI tool for Penetration Testing.
     domain_select_error = ("\n[!] Please choose one of: \n")
 
     test_domains = [
+        {"domain": "En3L Agent  (Autonomous)", "alias": "agent", "icon": "🤖⚡"},
         {"domain": "Mobile   Penetration Testing", "alias": "mobile", "icon": "📱🧪"},
         {"domain": "Internal Penetration Testing", "alias": "internal", "icon": "🖥️🔐"},
         {"domain": "External Penetration Testing", "alias": "external", "icon": "🌍🛰️"},

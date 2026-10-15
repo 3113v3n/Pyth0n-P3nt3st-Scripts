@@ -69,7 +69,49 @@ class MobileStaticScanConstants:
         "schemas.android.com",
         "android.googlesource.com",
         "www.w3.org",
+        # Standards/RFC bodies — never real app endpoints
+        "semver.org", "www.iana.org", "www.ietf.org", "tools.ietf.org", "www.rfc-editor.org",
+        "openid.net", "www.unicode.org", "cldr.unicode.org", "www.unoosa.org",
+        "unitsofmeasure.org", "ns.adobe.com",
+        # Library documentation hosts
+        "joda-time.sourceforge.net", "www.apache.org", "www.joda.org",
+        "youtrack.jetbrains.com", "issuetracker.google.com",
+        # Kotlin/Java doc hosts
+        "kotlinlang.org", "docs.oracle.com",
     }
+    # File path prefixes where http:// references are expected library/doc content.
+    # We skip emitting cleartext endpoint risk findings for these paths.
+    CLEARTEXT_SKIP_PATH_PREFIXES = (
+        "unknown/google/",
+        "unknown/googleapis/",
+        "meta-inf/",
+        "original/meta-inf/",
+        "assets/dexguard",
+    )
+    # File suffixes that are documentation/license carriers, not application logic.
+    CLEARTEXT_SKIP_SUFFIXES = (
+        ".proto",
+        "license.txt",
+        "notice.txt",
+        "license",
+        "notice",
+        "changelog",
+        "readme",
+        "authors",
+        "copying",
+    )
+    # Known library smali package prefixes where TLS indicator patterns are expected
+    # (they implement the API, they don't bypass it). Suppresses false positives in
+    # HostnameVerifier/X509TrustManager scanning.
+    TLS_LIBRARY_PATH_PREFIXES = (
+        "smali_classes3/okhttp3/",
+        "smali_classes3/okio/",
+        "smali/com/google/android/libraries/places/",
+        "smali_classes2/com/google/android/libraries/places/",
+        "smali_classes3/com/google/firebase/perf/",
+        "smali_classes2/com/google/android/gms/",
+        "smali/com/google/android/gms/",
+    )
     REPO_REFERENCE_HOSTS = {"github.com", "www.github.com", "gitlab.com", "bitbucket.org"}
     NETWORK_CONTEXT_HINTS = (
         "http://", "https://", "wss://", "host", "ip", "endpoint",
@@ -101,6 +143,27 @@ class MobileStaticScanConstants:
         "android.permission.READ_MEDIA_AUDIO",
         "android.permission.READ_PHONE_STATE",
         "android.permission.CALL_PHONE",
+    }
+    # Permissions deprecated in a given API level, with reason and replacement.
+    DEPRECATED_ANDROID_PERMISSIONS: dict[str, tuple[int, str]] = {
+        "android.permission.USE_FINGERPRINT": (28, "Replaced by USE_BIOMETRIC (API 28+)"),
+        "android.permission.READ_PHONE_NUMBERS": (30, "Covered by READ_PHONE_STATE since API 30"),
+        "android.permission.GET_ACCOUNTS": (26, "No longer grants account visibility (API 26+)"),
+        "android.permission.PROCESS_OUTGOING_CALLS": (29, "Replaced by CALL_SCREENING role (API 29+)"),
+        "android.permission.MOUNT_UNMOUNT_FILESYSTEMS": (0, "Legacy filesystem mount permission"),
+    }
+    # Keywords in activity/service class names that suggest a debug/test component.
+    TEST_COMPONENT_KEYWORDS = (
+        "uitest", "ui_test", "uiautomation", "debugactivity", "testactivity",
+        "devactivity", "devsettings", "debugsettings", "stubactivity",
+        "mockactivity", "sandboxactivity",
+    )
+    # High-severity location permissions — banking apps rarely need fine location.
+    HIGH_SENSITIVITY_PERMISSIONS = {
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.READ_SMS",
+        "android.permission.RECEIVE_SMS",
+        "android.permission.RECORD_AUDIO",
     }
 
     SECRET_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
@@ -215,19 +278,34 @@ class MobileStaticScanConstants:
             "crypto",
             "Weak Hash Algorithm Usage",
             "high",
-            re.compile(r"(?i)messagedigest\.getinstance\(\"(?:md5|sha-1)\"\)"),
+            re.compile(
+                r"(?i)(?:"
+                r"messagedigest\.getinstance\(\"(?:md5|sha-1)\"\)"          # Java/Kotlin source
+                r"|const-string[^\n]+\"(?:md5|sha-1)\""                     # Smali bytecode
+                r")"
+            ),
         ),
         (
             "crypto",
             "Weak Cipher Mode (ECB) Usage",
             "high",
-            re.compile(r"(?i)cipher\.getinstance\(\"[^\"]*ecb[^\"]*\"\)"),
+            re.compile(
+                r"(?i)(?:"
+                r"cipher\.getinstance\(\"[^\"]*ecb[^\"]*\"\)"               # Java/Kotlin source
+                r"|const-string[^\n]+\"[^\"]*(?:ecb)[^\"]*\""               # Smali bytecode
+                r")"
+            ),
         ),
         (
             "crypto",
             "Weak Cipher Algorithm Usage",
             "high",
-            re.compile(r"(?i)cipher\.getinstance\(\"(?:des|desede|rc2|rc4)[^\"]*\"\)"),
+            re.compile(
+                r"(?i)(?:"
+                r"cipher\.getinstance\(\"(?:des|desede|rc2|rc4)[^\"]*\"\)"  # Java/Kotlin source
+                r"|const-string[^\n]+\"(?:des|desede|rc2|rc4)(?:/[^\"]+)?\""  # Smali bytecode
+                r")"
+            ),
         ),
         (
             "webview",
@@ -346,4 +424,24 @@ class MobileStaticScanConstants:
             "info",
             ("androidkeystore", "encryptedsharedpreferences", "keychain", "ksecattr"),
         ),
+        (
+            "remote_config",
+            "Firebase Remote Config in Use",
+            "info",
+            ("firebaseremoteconfig", "remoteconfig.getinstance", "remoteconfigregistrar"),
+        ),
+        (
+            "obfuscation",
+            "Code Obfuscation / Anti-Reversing Tool Detected",
+            "info",
+            ("pairip", "dexguard", "proguard", "r8", "vmrunner", "vmdecryptor"),
+        ),
     ]
+
+    # Sensitivity map: permission -> severity override (when it warrants more than "low")
+    PERMISSION_SEVERITY_OVERRIDES: dict[str, str] = {
+        "android.permission.ACCESS_FINE_LOCATION": "medium",
+        "android.permission.READ_SMS": "high",
+        "android.permission.RECEIVE_SMS": "high",
+        "android.permission.RECORD_AUDIO": "medium",
+    }

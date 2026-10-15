@@ -11,9 +11,9 @@ import re
 from pathlib import Path
 
 from utils.shared.commands import Commands
+
 from .external_constants import NUCLEI_CONCURRENCY, SAFE_NUCLEI_CONCURRENCY
 from .tooling import available_name
-
 
 NUCLEI_BIN = "nuclei"
 SEVERITY_LEVELS = ("info", "low", "medium", "high", "critical")

@@ -8,13 +8,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from utils.shared.commands import Commands
+
 from .external_constants import (
     GAUPLUS_THREADS,
     SAFE_GAUPLUS_THREADS,
     SENSITIVE_EXTENSION_RE,
 )
 from .tooling import available_name
-
 
 # Tool order: gauplus first (more sources), waybackurls as fallback.
 URL_TOOL_PRIORITY = (("gauplus", "gau"), ("waybackurls",))

@@ -13,11 +13,18 @@ class MobileAssessment(MobileCommands):
         # [AI] Set by PentestFramework.initialize_classes(); None means disabled
         self.ai = None
 
-    @classmethod
-    def reset_class_states(cls):
-        """Reset the states of the class"""
-        cls.package_name = ""
-        cls.package_path = ""
+    def reset_state(self) -> None:
+        """Reset instance state to defaults between runs.
+
+        Previously a @classmethod writing class attributes, which never
+        affected a live instance.
+        """
+        self.package_name = ""
+        self.package_path = ""
+
+    def reset_class_states(self) -> None:
+        """Deprecated — use reset_state() on the instance instead."""
+        self.reset_state()
 
     def initialize_variables(self, data):
 
@@ -26,6 +33,11 @@ class MobileAssessment(MobileCommands):
         self.package_path = data["full_path"]  # fullpath to the application
         self.taxonomy_mode = data.get("taxonomy", "both")
         self.taxonomy_profile = data.get("taxonomy_profile", "balanced")
+        self.validation_mode = data.get("validation_mode", "static")
+        self.device_target = data.get("device_target", "")
+        self.package_name_override = data.get("package_name", "")
+        self.auth_flow_file = data.get("auth_flow_file", "")
+        self.mitm_proxy_file = data.get("mitm_proxy_file", "")
 
     def _inspect_files(self, test_domain: str, operating_system: str):
         """Execute the mobile application testing module
@@ -42,9 +54,16 @@ class MobileAssessment(MobileCommands):
         if self.ai and self.ai.enabled:
             findings = self._collect_mobile_findings()
             if findings:
+                self._set_scan_status("Analyzing findings with AI...")
                 ai_analysis = self.ai.analyze_mobile_findings(findings)
                 self.print_success_message(
                     message="AI Findings Analysis:", extras=f"\n{ai_analysis}")
+                if hasattr(self.ai, "record_module_artifact"):
+                    self.ai.record_module_artifact(
+                        module="mobile",
+                        artifact=findings,
+                        workspace=getattr(self, "mobile_output_dir", None),
+                    )
 
         self.print_last_execution_time(
             f"Analysis time for {self.package_name}:"
@@ -74,7 +93,6 @@ class MobileAssessment(MobileCommands):
         }
         basename = getattr(self, "file_name", "")
         platform = "android" if getattr(self, "file_type", "").lower() == "apk" else "ios"
-        prefix = f"{output_dir}/{basename}_{platform}"
 
         # Build a case-insensitive index of files once.
         file_lookup = {}

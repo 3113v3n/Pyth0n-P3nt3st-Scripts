@@ -10,8 +10,21 @@ import textwrap
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
+
+
+def _box_width(value: int | str) -> int:
+    """Narrow a layout width for opentui's ``Box`` signature.
+
+    ``Box(...)`` declares ``width: int | None`` in the opentui bindings, but the
+    renderer accepts percentage strings such as ``"100%"`` at runtime. This
+    narrows the value for the type checker only — no conversion happens.
+    """
+    return cast(int, value)
+
+
 
 
 class OpenTUIMenuRequired(RuntimeError):
@@ -19,6 +32,8 @@ class OpenTUIMenuRequired(RuntimeError):
 
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+_OPENTUI_RENDER_LOCK = threading.RLock()
+_OPENTUI_RENDER_DEPTH = 0
 
 
 @dataclass(frozen=True)
@@ -68,8 +83,32 @@ class TextViewerState:
     scroll_ratio: float
 
 
+@dataclass(frozen=True)
+class AgentConsoleAction:
+    mode: str
+    message: str
+
+
+@dataclass(frozen=True)
+class AgentConsoleLayout:
+    layout_direction: str
+    transcript_width: int
+    transcript_height: int
+    detail_limit: int
+    compact_details: bool
+
+
+@dataclass(frozen=True)
+class TextEditResult:
+    handled: bool
+    value: str
+    cursor: int
+
+
 def opentui_menu_enabled() -> bool:
     """Return True when OpenTUI should be used for interactive menus."""
+    if _opentui_render_active():
+        return False
     raw = os.environ.get("PENTEST_USE_OPENTUI", "1").strip().lower()
     if raw in {"0", "false", "no", "off"}:
         return False
@@ -82,6 +121,23 @@ def opentui_menu_enabled() -> bool:
     except Exception:
         return False
     return True
+
+
+def _opentui_render_active() -> bool:
+    with _OPENTUI_RENDER_LOCK:
+        return _OPENTUI_RENDER_DEPTH > 0
+
+
+@contextmanager
+def _opentui_render_session():
+    global _OPENTUI_RENDER_DEPTH
+    with _OPENTUI_RENDER_LOCK:
+        _OPENTUI_RENDER_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _OPENTUI_RENDER_LOCK:
+            _OPENTUI_RENDER_DEPTH = max(0, _OPENTUI_RENDER_DEPTH - 1)
 
 
 def ensure_opentui_menu_enabled(*, context: str) -> None:
@@ -127,6 +183,127 @@ def format_input_cursor_line(current: str, cursor: int) -> str:
     before = current_text[:cursor_index]
     after = current_text[cursor_index:]
     return f"> {before}▌{after}"
+
+
+def _delete_to_line_start(current: str, cursor: int) -> tuple[str, int]:
+    safe_cursor = max(0, min(int(cursor), len(current)))
+    return current[safe_cursor:], 0
+
+
+def _delete_to_line_end(current: str, cursor: int) -> tuple[str, int]:
+    safe_cursor = max(0, min(int(cursor), len(current)))
+    return current[:safe_cursor], safe_cursor
+
+
+def _delete_previous_word(current: str, cursor: int) -> tuple[str, int]:
+    safe_cursor = max(0, min(int(cursor), len(current)))
+    left = current[:safe_cursor]
+    boundary = len(left)
+    while boundary > 0 and left[boundary - 1].isspace():
+        boundary -= 1
+    while boundary > 0 and not left[boundary - 1].isspace():
+        boundary -= 1
+    remainder = current[safe_cursor:]
+    if boundary > 0 and current[:boundary][-1].isspace() and remainder[:1].isspace():
+        remainder = remainder.lstrip()
+    return current[:boundary] + remainder, boundary
+
+
+def _apply_text_edit_key(
+    current: str,
+    cursor: int,
+    *,
+    key: str,
+    ctrl: bool = False,
+    text: str = "",
+) -> TextEditResult:
+    safe_cursor = max(0, min(int(cursor), len(current)))
+    fragment = str(text or "")
+
+    if key in {"left", "arrowleft"} or (ctrl and key == "b"):
+        return TextEditResult(True, current, max(0, safe_cursor - 1))
+    if key in {"right", "arrowright"} or (ctrl and key == "f"):
+        return TextEditResult(True, current, min(len(current), safe_cursor + 1))
+    if key == "home" or (ctrl and key == "a"):
+        return TextEditResult(True, current, 0)
+    if key == "end" or (ctrl and key == "e"):
+        return TextEditResult(True, current, len(current))
+    if key == "backspace" or (ctrl and key == "h"):
+        if safe_cursor > 0:
+            return TextEditResult(True, current[: safe_cursor - 1] + current[safe_cursor:], safe_cursor - 1)
+        return TextEditResult(True, current, safe_cursor)
+    if key == "delete" or (ctrl and key == "d"):
+        if safe_cursor < len(current):
+            return TextEditResult(True, current[:safe_cursor] + current[safe_cursor + 1 :], safe_cursor)
+        return TextEditResult(True, current, safe_cursor)
+    if ctrl and key == "u":
+        next_value, next_cursor = _delete_to_line_start(current, safe_cursor)
+        return TextEditResult(True, next_value, next_cursor)
+    if ctrl and key == "k":
+        next_value, next_cursor = _delete_to_line_end(current, safe_cursor)
+        return TextEditResult(True, next_value, next_cursor)
+    if ctrl and key == "w":
+        next_value, next_cursor = _delete_previous_word(current, safe_cursor)
+        return TextEditResult(True, next_value, next_cursor)
+    if key == "space" and not ctrl:
+        next_value = current[:safe_cursor] + " " + current[safe_cursor:]
+        return TextEditResult(True, next_value, safe_cursor + 1)
+    if len(fragment) == 1 and not ctrl:
+        next_value = current[:safe_cursor] + fragment + current[safe_cursor:]
+        return TextEditResult(True, next_value, safe_cursor + len(fragment))
+    return TextEditResult(False, current, safe_cursor)
+
+
+def _compute_agent_console_layout(
+    *,
+    renderer_width: int,
+    renderer_height: int,
+) -> AgentConsoleLayout:
+    safe_width = max(92, int(renderer_width or 120))
+    safe_height = max(24, int(renderer_height or 40))
+    layout_direction = "row" if safe_width >= 148 else "column"
+    compact_details = layout_direction == "column" or safe_height < 34
+
+    if layout_direction == "row":
+        transcript_width = max(58, safe_width - 52)
+        transcript_height = max(10, safe_height - 26)
+        detail_limit = 8 if not compact_details else 5
+    else:
+        transcript_width = max(58, safe_width - 8)
+        transcript_height = max(8, safe_height - 34)
+        detail_limit = 4
+
+    return AgentConsoleLayout(
+        layout_direction=layout_direction,
+        transcript_width=transcript_width,
+        transcript_height=transcript_height,
+        detail_limit=detail_limit,
+        compact_details=compact_details,
+    )
+
+
+def _text_input_layout_direction(
+    *,
+    renderer_width: int,
+    total_lines: int,
+    value_length: int,
+) -> str:
+    safe_width = max(96, int(renderer_width or 120))
+    if int(total_lines or 0) > 2 or int(value_length or 0) > 180:
+        return "column"
+    return "row" if safe_width >= 160 else "column"
+
+
+def _agent_progress_layout_direction(
+    *,
+    renderer_width: int,
+    renderer_height: int,
+) -> str:
+    safe_width = max(96, int(renderer_width or 120))
+    safe_height = max(18, int(renderer_height or 40))
+    if safe_height < 28:
+        return "column"
+    return "row" if safe_width >= 128 else "column"
 
 
 def selected_option_details(model: MenuModel) -> list[str]:
@@ -479,6 +656,157 @@ def _wrap_viewer_lines(value: Any, *, width: int) -> list[str]:
     return wrapped_lines or [""]
 
 
+def _render_wrapped_text_lines(Text, value: Any, *, width: int, fg: str, bold: bool = False) -> list[Any]:
+    return [Text(line or " ", fg=fg, bold=bold) for line in _wrap_viewer_lines(value, width=width)]
+
+
+def _conservative_text_width(width: int, *, reserved: int = 6, minimum: int = 24) -> int:
+    return max(minimum, int(width or 0) - max(4, reserved))
+
+
+def _wrapped_line_count(value: Any, *, width: int) -> int:
+    return max(1, len(_wrap_viewer_lines(value, width=max(12, width))))
+
+
+def _wrap_input_buffer_lines(current: str, cursor: int, *, width: int) -> tuple[list[str], int]:
+    safe_current = _sanitize_viewer_text(current)
+    safe_cursor = max(0, min(int(cursor), len(safe_current)))
+    raw_with_cursor = safe_current[:safe_cursor] + "▌" + safe_current[safe_cursor:]
+    lines: list[str] = []
+    cursor_line_index = 0
+    line_index = 0
+    first_segment = True
+
+    for raw_line in raw_with_cursor.splitlines() or [raw_with_cursor]:
+        prefix = "> " if first_segment else "  "
+        available_width = max(12, width - len(prefix))
+        wrapped = textwrap.wrap(
+            raw_line or " ",
+            width=available_width,
+            replace_whitespace=False,
+            drop_whitespace=False,
+            break_long_words=True,
+            break_on_hyphens=False,
+        ) or [""]
+        for segment in wrapped:
+            if "▌" in segment:
+                cursor_line_index = line_index
+            lines.append(f"{prefix}{segment}")
+            line_index += 1
+            prefix = "  "
+        first_segment = False
+
+    return lines or ["> ▌"], cursor_line_index
+
+
+def _visible_input_buffer_lines(
+    current: str,
+    cursor: int,
+    *,
+    width: int,
+    max_lines: int,
+) -> tuple[list[str], int, int, int]:
+    lines, cursor_line_index = _wrap_input_buffer_lines(current, cursor, width=width)
+    total_lines = len(lines)
+    if total_lines <= max_lines:
+        return lines, 1 if total_lines else 0, total_lines, total_lines
+
+    slice_start = max(0, cursor_line_index - max_lines + 1)
+    slice_end = min(total_lines, slice_start + max_lines)
+    slice_start = max(0, slice_end - max_lines)
+    return lines[slice_start:slice_end], slice_start + 1, slice_end, total_lines
+
+
+def _recent_wrapped_output_lines(values: list[Any], *, width: int, max_lines: int) -> list[str]:
+    wrapped_lines: list[str] = []
+    for value in values:
+        wrapped_lines.extend(_wrap_viewer_lines(value, width=width))
+    if not wrapped_lines:
+        return ["Waiting for agent output..."]
+    return wrapped_lines[-max(1, max_lines):]
+
+
+def _line_presentation(value: Any) -> dict[str, Any]:
+    text = _sanitize_viewer_text(value)
+    clean = text.strip()
+    lower = clean.lower()
+    path_candidate = clean[2:].strip() if clean.startswith(("- ", "* ")) else clean
+
+    style = {"fg": "#E2E8F0", "bold": False}
+    if not clean:
+        return style
+
+    if clean.startswith("──") or clean.startswith("=") or set(clean) <= {"=", "─", "-", " "}:
+        return {"fg": "#94A3B8", "bold": False}
+    if clean.startswith("[!]") or " error:" in lower or lower.startswith("error"):
+        return {"fg": "#F87171", "bold": True}
+    if "warning" in lower or clean.startswith("[-]"):
+        return {"fg": "#FCD34D", "bold": clean.startswith("[-] Warning")}
+    if clean.startswith("[+]") or " completed" in lower or " saved " in lower:
+        return {"fg": "#4ADE80", "bold": True}
+    if clean.startswith("[#] DEBUG") or "debug:" in lower:
+        return {"fg": "#94A3B8", "bold": False}
+    if "[trace]" in lower:
+        return {"fg": "#7DD3FC", "bold": False}
+    if clean.startswith("[Navigation]"):
+        return {"fg": "#94A3B8", "bold": False}
+    if clean.startswith("User:") or clean.startswith("Operator:"):
+        return {"fg": "#67E8F9", "bold": True}
+    if clean.startswith("Assistant:") or clean.startswith("En3L:"):
+        return {"fg": "#C4B5FD", "bold": True}
+    if clean.startswith("[Step "):
+        return {"fg": "#67E8F9", "bold": True}
+    if clean.startswith("[Token]"):
+        return {"fg": "#F59E0B", "bold": True}
+    if clean.startswith("[Parallel]") or clean.startswith("[Batch]"):
+        return {"fg": "#38BDF8", "bold": True}
+    if clean.startswith("[Tool"):
+        return {"fg": "#F59E0B", "bold": True}
+    if clean.startswith("[Result]"):
+        return {"fg": "#34D399", "bold": False}
+    if clean.startswith("[En3L Agent]") or clean.startswith("[En3L]") or clean.startswith("[AI Monitor]"):
+        return {"fg": "#C4B5FD", "bold": True}
+    if clean.startswith(("Current Scope:", "Current Scope Preview:", "Latest Assessment Digest:", "Conversation:", "Recent Conversation:", "Latest Captured Run Output:", "Recent autonomous actions:")):
+        return {"fg": "#A78BFA", "bold": True}
+    if clean.startswith("Findings:") or clean.startswith("Next actions:"):
+        return {"fg": "#C4B5FD", "bold": True}
+    if clean.startswith("Saved Outputs:") or clean.startswith("Saved Files:"):
+        return {"fg": "#4ADE80", "bold": True}
+    if clean.startswith("Token usage:"):
+        return {"fg": "#4ADE80", "bold": True}
+    if clean.startswith("MITRE:"):
+        return {"fg": "#7DD3FC", "bold": False}
+    if lower.startswith("risk band"):
+        if "critical" in lower or "high" in lower:
+            return {"fg": "#F87171", "bold": True}
+        if "medium" in lower:
+            return {"fg": "#F59E0B", "bold": True}
+        return {"fg": "#93C5FD", "bold": True}
+    if lower.startswith(("application:", "files scanned:", "bytes scanned:", "risk findings:", "combined risk", "taxonomy tagged:", "processed:")):
+        return {"fg": "#67E8F9", "bold": True}
+    if "[CRITICAL]" in clean or "[HIGH]" in clean:
+        return {"fg": "#F87171", "bold": True}
+    if "[MEDIUM]" in clean:
+        return {"fg": "#F59E0B", "bold": True}
+    if "[LOW]" in clean or "[INFO]" in clean:
+        return {"fg": "#93C5FD", "bold": True}
+    if (
+        path_candidate.startswith("/")
+        or path_candidate.startswith("./")
+        or path_candidate.startswith("../")
+        or "output_directory/" in path_candidate
+        or path_candidate.endswith((".json", ".md", ".txt", ".xlsx", ".csv", ".html", ".gnmap", ".png"))
+    ):
+        return {"fg": "#67E8F9", "bold": False}
+    return style
+
+
+def _render_thematic_text(Text, value: Any):
+    text = _sanitize_viewer_text(value) or " "
+    style = _line_presentation(text)
+    return Text(text, fg=style["fg"], bold=style["bold"])
+
+
 def _compute_text_viewer_state(
     *,
     body: str,
@@ -488,7 +816,7 @@ def _compute_text_viewer_state(
 ) -> TextViewerState:
     safe_width = max(72, int(renderer_width or 120))
     safe_height = max(18, int(renderer_height or 40))
-    content_width = max(56, safe_width - 8)
+    content_width = max(56, _conservative_text_width(safe_width, reserved=10, minimum=56))
     visible_lines = max(12, safe_height - 10)
     body_lines = tuple(_wrap_viewer_lines(body, width=content_width))
     max_scroll = max(0, len(body_lines) - visible_lines)
@@ -596,7 +924,7 @@ async def _render_opentui_text_viewer(
         progress_percent = int(round(viewer_state.scroll_ratio * 100))
 
         content_panel = Box(
-            *[Text(line or " ", fg="#E2E8F0") for line in visible_slice],
+            *[_render_thematic_text(Text, line) for line in visible_slice],
             border=True,
             border_style="rounded",
             border_color="#1D4ED8",
@@ -667,15 +995,16 @@ def run_opentui_text_viewer(
     footer: str = "↑/↓ or j/k scroll • PgUp/PgDn page • Enter/Esc close",
 ) -> None:
     _reset_opentui_runtime_state()
-    asyncio.run(
-        _render_opentui_text_viewer(
-            title=title,
-            prompt=prompt,
-            body=body,
-            subtitle=subtitle,
-            footer=footer,
+    with _opentui_render_session():
+        asyncio.run(
+            _render_opentui_text_viewer(
+                title=title,
+                prompt=prompt,
+                body=body,
+                subtitle=subtitle,
+                footer=footer,
+            )
         )
-    )
 
 
 async def _render_opentui_text_input(
@@ -753,6 +1082,7 @@ async def _render_opentui_text_input(
         key = _event_name(event)
         current = value_signal()
         cursor = cursor_signal()
+        ctrl_pressed = bool(getattr(event, "ctrl", False))
 
         if key in enter_keys:
             _confirm()
@@ -762,58 +1092,89 @@ async def _render_opentui_text_input(
             _cancel()
             event.stop()
             return
+        if ctrl_pressed and key == "c":
+            _cancel()
+            event.stop()
+            return
+        normalized_key = key
         if key in left_keys:
-            cursor_signal.set(max(0, cursor - 1))
-            event.stop()
-            return
-        if key in right_keys:
-            cursor_signal.set(min(len(current), cursor + 1))
-            event.stop()
-            return
-        if key in home_keys:
-            cursor_signal.set(0)
-            event.stop()
-            return
-        if key in end_keys:
-            cursor_signal.set(len(current))
-            event.stop()
-            return
-        if key in backspace_keys:
-            if cursor > 0:
-                _set_state(current[: cursor - 1] + current[cursor:], cursor - 1)
-            event.stop()
-            return
-        if key in delete_keys:
-            if cursor < len(current):
-                _set_state(current[:cursor] + current[cursor + 1 :], cursor)
-            event.stop()
-            return
-        if key == str(getattr(Keys, "SPACE", "space")).lower() or key == "space":
-            _insert_text(" ")
-            event.stop()
-            return
-        if len(getattr(event, "key", "")) == 1 and not any(
-            getattr(event, modifier, False) for modifier in ("ctrl", "alt", "meta", "hyper")
-        ):
-            _insert_text(str(event.key))
-            event.stop()
+            normalized_key = "left"
+        elif key in right_keys:
+            normalized_key = "right"
+        elif key in home_keys:
+            normalized_key = "home"
+        elif key in end_keys:
+            normalized_key = "end"
+        elif key in backspace_keys:
+            normalized_key = "backspace"
+        elif key in delete_keys:
+            normalized_key = "delete"
+        elif key == str(getattr(Keys, "SPACE", "space")).lower():
+            normalized_key = "space"
 
-    def _render_input_line() -> str:
-        return format_input_cursor_line(value_signal(), cursor_signal())
+        edit_result = _apply_text_edit_key(
+            current,
+            cursor,
+            key=normalized_key,
+            ctrl=ctrl_pressed,
+            text=str(getattr(event, "key", "")),
+        )
+        if edit_result.handled:
+            _set_state(edit_result.value, edit_result.cursor)
+            event.stop()
 
     @component
     def App():
         renderer_ref["value"] = use_renderer()
+        renderer = renderer_ref["value"]
         use_keyboard(_handle_key)
         use_paste(_handle_paste)
 
         current = value_signal()
-        detail_lines = _wrap_viewer_lines(current or " ", width=56)
+        renderer_width = max(96, int(getattr(renderer, "width", 120) or 120))
+        prompt_width = max(48, _conservative_text_width(renderer_width, reserved=14, minimum=48))
+        stacked_buffer_width = max(36, renderer_width - 12)
+        stacked_buffer_content_width = _conservative_text_width(stacked_buffer_width, reserved=8, minimum=28)
+        stacked_total_lines = len(_wrap_input_buffer_lines(current, cursor_signal(), width=stacked_buffer_content_width)[0])
+        layout_direction = _text_input_layout_direction(
+            renderer_width=renderer_width,
+            total_lines=stacked_total_lines,
+            value_length=len(current),
+        )
+        detail_width = (
+            max(34, renderer_width - 12)
+            if layout_direction == "column"
+            else max(34, min(52, renderer_width // 2))
+        )
+        buffer_width = (
+            max(36, renderer_width - 12)
+            if layout_direction == "column"
+            else max(36, renderer_width - (detail_width + 12))
+        )
+        detail_content_width = _conservative_text_width(detail_width, reserved=8, minimum=28)
+        buffer_content_width = _conservative_text_width(buffer_width, reserved=8, minimum=28)
+        buffer_lines, line_start, line_end, total_lines = _visible_input_buffer_lines(
+            current,
+            cursor_signal(),
+            width=buffer_content_width,
+            max_lines=8,
+        )
+        inspector_lines, inspector_start, inspector_end, inspector_total = _visible_input_buffer_lines(
+            current,
+            cursor_signal(),
+            width=detail_content_width,
+            max_lines=10 if layout_direction == "column" else 6,
+        )
 
         input_panel = Box(
             Text("Input Buffer", fg="#A78BFA", bold=True),
-            Text(lambda: _render_input_line(), fg="#E2E8F0", bold=True),
-            Text(lambda: f"{len(value_signal())} character(s)", fg="#67E8F9"),
+            Text(
+                f"Viewing lines {line_start}-{line_end} of {max(1, total_lines)}",
+                fg="#67E8F9",
+                bold=True,
+            ),
+            *[Text(line or " ", fg="#E2E8F0", bold="▌" in line) for line in buffer_lines],
+            Text(f"{len(value_signal())} character(s)", fg="#67E8F9"),
             border=True,
             border_style="rounded",
             border_color="#22D3EE",
@@ -821,17 +1182,24 @@ async def _render_opentui_text_input(
             padding=1,
             gap=1,
             flex_grow=1,
+            flex_shrink=0,
+            width=_box_width(buffer_width if layout_direction == "row" else "100%"),
         )
 
         detail_panel = Box(
             Text("Input Inspector", fg="#4ADE80", bold=True),
-            Text(lambda: normalize_menu_text(prompt), fg="#FCD34D"),
-            *[Text(line or " ", fg="#CBD5E1") for line in detail_lines[:8]],
+            Text(
+                f"Aligned wrap lines {inspector_start}-{inspector_end} of {max(1, inspector_total)}",
+                fg="#FCD34D",
+                bold=True,
+            ),
+            *[Text(line or " ", fg="#CBD5E1", bold="▌" in line) for line in inspector_lines],
             Box(
                 Text("Hotkeys", fg="#F472B6", bold=True),
                 Text("Type characters • paste supported", fg="#CBD5E1"),
-                Text("←/→ • move • Home/End • jump", fg="#CBD5E1"),
-                Text("Backspace/Delete • edit", fg="#CBD5E1"),
+                Text("←/→ or Ctrl+B/F • move • Home/End or Ctrl+A/E • jump", fg="#CBD5E1"),
+                Text("Backspace/Delete or Ctrl+H/D • edit", fg="#CBD5E1"),
+                Text("Ctrl+W/U/K • delete word/left/right • Ctrl+C • cancel", fg="#CBD5E1"),
                 Text("Enter • submit • Esc • cancel", fg="#CBD5E1"),
                 border=True,
                 border_style="rounded",
@@ -859,17 +1227,24 @@ async def _render_opentui_text_input(
             padding=1,
             gap=1,
             min_width=36,
+            flex_shrink=0,
+            width=_box_width(detail_width if layout_direction == "row" else "100%"),
         )
 
         return Box(
             Box(
-                Text(lambda: f"✦ {normalize_menu_text(title)}", fg="#F472B6", bold=True),
+                Text(f"✦ {normalize_menu_text(title)}", fg="#F472B6", bold=True),
                 Text(
-                    lambda: normalize_menu_text(subtitle)
+                    normalize_menu_text(subtitle)
                     or "Capture the next value directly in the TUI.",
                     fg="#C4B5FD",
                 ),
-                Text(lambda: normalize_menu_text(prompt), fg="#67E8F9"),
+                *_render_wrapped_text_lines(
+                    Text,
+                    prompt,
+                    width=prompt_width,
+                    fg="#67E8F9",
+                ),
                 border=True,
                 border_style="rounded",
                 border_color="#7C3AED",
@@ -880,7 +1255,7 @@ async def _render_opentui_text_input(
             Box(
                 input_panel,
                 detail_panel,
-                flex_direction="row" if len(current) < 160 else "column",
+                flex_direction=layout_direction,
                 gap=1,
                 flex_grow=1,
                 align_items="stretch",
@@ -924,7 +1299,8 @@ def run_opentui_text_input(
         footer=footer,
     )
     try:
-        value = asyncio.run(coro)
+        with _opentui_render_session():
+            value = asyncio.run(coro)
         if value is None and cancel_raises is not None:
             raise cancel_raises()
         return value
@@ -933,6 +1309,423 @@ def run_opentui_text_input(
             raise
         coro.close()
         return None
+
+
+_AGENT_CONSOLE_MODES: tuple[dict[str, str], ...] = (
+    {
+        "value": "ask",
+        "label": "Ask Follow-Up",
+        "description": "Ask the AI about the latest assessment without starting a new run.",
+    },
+    {
+        "value": "continue",
+        "label": "Continue Assessment",
+        "description": "Give the agent a new instruction and let it keep working from the current context.",
+    },
+    {
+        "value": "rerun",
+        "label": "Rerun With New Scope",
+        "description": "Replace the active scope and launch a fresh autonomous assessment.",
+    },
+)
+
+
+async def _render_opentui_agent_console(
+    *,
+    title: str,
+    prompt: str,
+    body: str,
+    details: tuple[str, ...] = (),
+    subtitle: str = "",
+    initial_value: str = "",
+    footer: str = "Tab switches mode • Enter submits • ↑/↓ scroll • Esc/q exits the console",
+) -> AgentConsoleAction | None:
+    from opentui import (
+        Box,
+        Keys,
+        Signal,
+        Text,
+        component,
+        render,
+        use_keyboard,
+        use_paste,
+        use_renderer,
+    )
+
+    value_signal = Signal(str(initial_value or ""))
+    cursor_signal = Signal(len(str(initial_value or "")))
+    scroll_offset = Signal(0)
+    mode_index = Signal(0)
+    submitted: dict[str, AgentConsoleAction | None] = {"value": None}
+    renderer_ref: dict[str, Any] = {"value": None}
+
+    enter_keys = {
+        str(getattr(Keys, "RETURN", "")).lower(),
+        str(getattr(Keys, "ENTER", "")).lower(),
+        str(getattr(Keys, "LINEFEED", "")).lower(),
+        "return",
+        "enter",
+        "linefeed",
+    }
+    cancel_keys = {str(getattr(Keys, "ESCAPE", "")).lower(), "escape", "esc", "q"}
+    left_keys = {str(getattr(Keys, "LEFT", "")).lower(), "left", "arrowleft"}
+    right_keys = {str(getattr(Keys, "RIGHT", "")).lower(), "right", "arrowright"}
+    home_keys = {str(getattr(Keys, "HOME", "")).lower(), "home"}
+    end_keys = {str(getattr(Keys, "END", "")).lower(), "end"}
+    backspace_keys = {str(getattr(Keys, "BACKSPACE", "")).lower(), "backspace"}
+    delete_keys = {str(getattr(Keys, "DELETE", "")).lower(), "delete"}
+    up_keys = {str(getattr(Keys, "UP", "")).lower(), "up", "arrowup", "k"}
+    down_keys = {str(getattr(Keys, "DOWN", "")).lower(), "down", "arrowdown", "j"}
+    page_up_keys = {str(getattr(Keys, "PAGE_UP", "")).lower(), "pageup"}
+    page_down_keys = {str(getattr(Keys, "PAGE_DOWN", "")).lower(), "pagedown"}
+    tab_keys = {str(getattr(Keys, "TAB", "")).lower(), "tab"}
+
+    def _stop_renderer() -> None:
+        renderer = renderer_ref.get("value")
+        if renderer is not None:
+            renderer.stop()
+
+    def _set_state(new_value: str, new_cursor: int | None = None) -> None:
+        value_signal.set(new_value)
+        if new_cursor is None:
+            new_cursor = len(new_value)
+        cursor_signal.set(max(0, min(new_cursor, len(new_value))))
+
+    def _insert_text(fragment: str) -> None:
+        current = value_signal()
+        cursor = cursor_signal()
+        next_value = current[:cursor] + fragment + current[cursor:]
+        _set_state(next_value, cursor + len(fragment))
+
+    def _set_scroll(next_offset: int, *, max_scroll: int) -> None:
+        scroll_offset.set(max(0, min(next_offset, max_scroll)))
+
+    def _submit() -> None:
+        message = str(value_signal() or "").strip()
+        if not message:
+            return
+        selected_mode = _AGENT_CONSOLE_MODES[mode_index()]
+        submitted["value"] = AgentConsoleAction(
+            mode=selected_mode["value"],
+            message=message,
+        )
+        _stop_renderer()
+
+    def _cancel() -> None:
+        submitted["value"] = None
+        _stop_renderer()
+
+    def _handle_paste(event: Any) -> None:
+        text = getattr(event, "text", None)
+        if text:
+            _insert_text(str(text))
+            event.stop()
+
+    @component
+    def App():
+        renderer_ref["value"] = use_renderer()
+        renderer = renderer_ref["value"]
+        console_layout = _compute_agent_console_layout(
+            renderer_width=getattr(renderer, "width", 120),
+            renderer_height=getattr(renderer, "height", 40),
+        )
+
+        transcript_state = _compute_text_viewer_state(
+            body=body,
+            renderer_width=console_layout.transcript_width,
+            renderer_height=console_layout.transcript_height,
+            requested_offset=scroll_offset(),
+        )
+        current_offset = transcript_state.current_offset
+        if current_offset != scroll_offset():
+            scroll_offset.set(current_offset)
+
+        current_mode = _AGENT_CONSOLE_MODES[mode_index()]
+
+        def _handle_key(event: Any) -> None:
+            key = _event_name(event)
+            current = value_signal()
+            cursor = cursor_signal()
+            ctrl_pressed = bool(getattr(event, "ctrl", False))
+
+            if key in enter_keys:
+                _submit()
+                event.stop()
+                return
+            if key in cancel_keys:
+                _cancel()
+                event.stop()
+                return
+            if ctrl_pressed and key == "c":
+                _cancel()
+                event.stop()
+                return
+            if key in tab_keys:
+                mode_index.set((mode_index() + 1) % len(_AGENT_CONSOLE_MODES))
+                event.stop()
+                return
+            if key in up_keys:
+                _set_scroll(current_offset - 1, max_scroll=transcript_state.max_scroll)
+                event.stop()
+                return
+            if key in down_keys:
+                _set_scroll(current_offset + 1, max_scroll=transcript_state.max_scroll)
+                event.stop()
+                return
+            if ctrl_pressed and key == "p":
+                _set_scroll(current_offset - 1, max_scroll=transcript_state.max_scroll)
+                event.stop()
+                return
+            if ctrl_pressed and key == "n":
+                _set_scroll(current_offset + 1, max_scroll=transcript_state.max_scroll)
+                event.stop()
+                return
+            if key in page_up_keys:
+                _set_scroll(current_offset - transcript_state.visible_lines, max_scroll=transcript_state.max_scroll)
+                event.stop()
+                return
+            if key in page_down_keys:
+                _set_scroll(current_offset + transcript_state.visible_lines, max_scroll=transcript_state.max_scroll)
+                event.stop()
+                return
+            normalized_key = key
+            if key in left_keys:
+                normalized_key = "left"
+            elif key in right_keys:
+                normalized_key = "right"
+            elif key in home_keys:
+                normalized_key = "home"
+            elif key in end_keys:
+                normalized_key = "end"
+            elif key in backspace_keys:
+                normalized_key = "backspace"
+            elif key in delete_keys:
+                normalized_key = "delete"
+            elif key == str(getattr(Keys, "SPACE", "space")).lower():
+                normalized_key = "space"
+
+            edit_result = _apply_text_edit_key(
+                current,
+                cursor,
+                key=normalized_key,
+                ctrl=ctrl_pressed,
+                text=str(getattr(event, "key", "")),
+            )
+            if edit_result.handled:
+                _set_state(edit_result.value, edit_result.cursor)
+                event.stop()
+
+        use_keyboard(_handle_key)
+        use_paste(_handle_paste)
+
+        visible_slice = transcript_state.body_lines[
+            current_offset: current_offset + transcript_state.visible_lines
+        ] or ("No conversation available yet.",)
+        progress_percent = int(round(transcript_state.scroll_ratio * 100))
+        renderer_width = max(92, int(getattr(renderer, "width", 120) or 120))
+        detail_panel_width = (
+            max(40, renderer_width - console_layout.transcript_width - 8)
+            if console_layout.layout_direction == "row"
+            else max(40, renderer_width - 8)
+        )
+        detail_content_width = _conservative_text_width(detail_panel_width, reserved=8, minimum=30)
+        mode_panels = []
+        for index, mode in enumerate(_AGENT_CONSOLE_MODES):
+            is_selected = mode_index() == index
+            mode_panels.append(
+                Box(
+                    Text(
+                        f"{'●' if is_selected else '○'} {mode['label']}",
+                        fg="#E2E8F0" if is_selected else "#CBD5E1",
+                        bold=is_selected,
+                    ),
+                    Text(
+                        mode["description"],
+                        fg="#FDE68A" if is_selected else "#94A3B8",
+                    ),
+                    border=True,
+                    border_style="rounded",
+                    border_color="#22D3EE" if is_selected else "#334155",
+                    background_color="#082F49" if is_selected else "#0F172A",
+                    padding=1,
+                    gap=1,
+                )
+            )
+        detail_lines: list[Any] = []
+        for line in details[: console_layout.detail_limit]:
+            detail_lines.extend(
+                Text(segment or " ", fg="#CBD5E1")
+                for segment in _wrap_viewer_lines(line, width=detail_content_width)
+            )
+        composer_lines, composer_start, composer_end, composer_total = _visible_input_buffer_lines(
+            value_signal(),
+            cursor_signal(),
+            width=_conservative_text_width(console_layout.transcript_width, reserved=10, minimum=30),
+            max_lines=6,
+        )
+        if console_layout.compact_details:
+            mode_summary_children: list[Any] = [
+                Text("Current Mode", fg="#F472B6", bold=True),
+                Text(current_mode["label"], fg="#E2E8F0", bold=True),
+                Text(current_mode["description"], fg="#CBD5E1"),
+            ]
+        else:
+            mode_summary_children = mode_panels
+
+        transcript_panel = Box(
+            Text("Conversation", fg="#4ADE80", bold=True),
+            *[_render_thematic_text(Text, line) for line in visible_slice],
+            border=True,
+            border_style="rounded",
+            border_color="#1D4ED8",
+            title=(
+                f"Conversation • lines {transcript_state.line_start}-{transcript_state.line_end} "
+                f"of {len(transcript_state.body_lines)}"
+            ),
+            padding=1,
+            gap=0,
+            flex_grow=1,
+            flex_shrink=0,
+            width=_box_width(
+                console_layout.transcript_width if console_layout.layout_direction == "row" else "100%"
+            ),
+        )
+        input_panel = Box(
+            Text("Message Composer", fg="#A78BFA", bold=True),
+            Text(lambda: f"Mode: {current_mode['label']}", fg="#67E8F9", bold=True),
+            Text(
+                f"Viewing lines {composer_start}-{composer_end} of {max(1, composer_total)}",
+                fg="#67E8F9",
+                bold=True,
+            ),
+            *[Text(line or " ", fg="#E2E8F0", bold="▌" in line) for line in composer_lines],
+            Text(
+                lambda: (
+                    f"{len(value_signal())} character(s) • Enter submits {current_mode['label'].lower()}"
+                ),
+                fg="#CBD5E1",
+            ),
+            border=True,
+            border_style="rounded",
+            border_color="#22D3EE",
+            background_color="#082F49",
+            padding=1,
+            gap=1,
+        )
+        detail_panel = Box(
+            Text("Session Snapshot", fg="#A78BFA", bold=True),
+            *detail_lines,
+            *mode_summary_children,
+            Box(
+                Text("Hotkeys", fg="#F472B6", bold=True),
+                Text("Tab • switch interaction mode", fg="#CBD5E1"),
+                Text("Type/paste • edit the next message", fg="#CBD5E1"),
+                Text("↑/↓ or j/k or Ctrl+P/N • scroll conversation", fg="#CBD5E1"),
+                Text("Ctrl+A/E/B/F • cursor • Ctrl+W/U/K • delete", fg="#CBD5E1"),
+                Text("PgUp/PgDn • page • Enter • submit • Esc/q/Ctrl+C • exit", fg="#CBD5E1"),
+                border=True,
+                border_style="rounded",
+                border_color="#4C1D95",
+                background_color="#1E1B4B",
+                padding=1,
+                gap=1,
+            ),
+            border=True,
+            border_style="rounded",
+            border_color="#166534",
+            background_color="#052E16",
+            padding=1,
+            gap=1,
+            min_width=40,
+            flex_shrink=0,
+            width=_box_width(
+                detail_panel_width if console_layout.layout_direction == "row" else "100%"
+            ),
+        )
+
+        return Box(
+            Box(
+                Text(f"✦ {normalize_menu_text(title)}", fg="#F472B6", bold=True),
+                Text(
+                    normalize_menu_text(subtitle)
+                    or "Chat-style TUI control surface for the autonomous AI module.",
+                    fg="#C4B5FD",
+                ),
+                *_render_wrapped_text_lines(
+                    Text,
+                    prompt,
+                    width=max(48, _conservative_text_width(console_layout.transcript_width, reserved=10, minimum=48)),
+                    fg="#67E8F9",
+                ),
+                border=True,
+                border_style="rounded",
+                border_color="#7C3AED",
+                background_color="#1E1B4B",
+                padding=1,
+                gap=1,
+            ),
+            Box(
+                transcript_panel,
+                detail_panel,
+                flex_direction=console_layout.layout_direction,
+                gap=1,
+                flex_grow=1,
+                align_items="stretch",
+            ),
+            input_panel,
+            Box(
+                Text(lambda: normalize_menu_text(footer), fg="#CBD5E1"),
+                Text(
+                    lambda: (
+                        f"Scroll {progress_percent}% • mode {current_mode['label']} • "
+                        f"line {transcript_state.line_start}/{max(1, len(transcript_state.body_lines))}"
+                    ),
+                    fg="#4ADE80",
+                    bold=True,
+                ),
+                border=True,
+                border_style="rounded",
+                border_color="#475569",
+                background_color="#020617",
+                padding=1,
+                flex_direction="row",
+                justify_content="space-between",
+                gap=2,
+            ),
+            padding=1,
+            gap=1,
+            background_color="#020617",
+        )
+
+    await render(App)
+    return submitted["value"]
+
+
+def run_opentui_agent_console(
+    *,
+    title: str,
+    prompt: str,
+    body: str,
+    details: tuple[str, ...] = (),
+    subtitle: str = "",
+    initial_value: str = "",
+    footer: str = "Tab switches mode • Enter submits • ↑/↓ scroll • Esc/q exits the console",
+) -> AgentConsoleAction | None:
+    _reset_opentui_runtime_state()
+    coro = _render_opentui_agent_console(
+        title=title,
+        prompt=prompt,
+        body=body,
+        details=details,
+        subtitle=subtitle,
+        initial_value=initial_value,
+        footer=footer,
+    )
+    try:
+        with _opentui_render_session():
+            return asyncio.run(coro)
+    finally:
+        coro.close()
 
 
 def _render_progress_meter(progress_ratio: float, *, width: int = 28) -> str:
@@ -1007,14 +1800,178 @@ async def _render_opentui_progress_display(
         use_keyboard(_handle_key)
 
         snapshot = dict(snapshot_signal() or {})
-        layout_direction = "row" if getattr(renderer, "width", 120) >= 110 else "column"
+        view_mode = normalize_menu_text(snapshot.get("view_mode", "scan")).lower() or "scan"
+        renderer_width = max(96, int(getattr(renderer, "width", 120) or 120))
+        layout_direction = "row" if renderer_width >= 110 else "column"
         progress_ratio = float(snapshot.get("progress_ratio", 0.0) or 0.0)
+        status_message = normalize_menu_text(snapshot.get("status_message", "Preparing scan..."))
+        token_usage = snapshot.get("token_usage", {}) or {}
+        input_tokens = int(token_usage.get("input_tokens", 0) or 0)
+        output_tokens = int(token_usage.get("output_tokens", 0) or 0)
+        total_tokens = int(token_usage.get("total_tokens", 0) or 0)
+
+        if view_mode == "agent":
+            safe_height = max(18, int(getattr(renderer, "height", 40) or 40))
+            layout_direction = _agent_progress_layout_direction(
+                renderer_width=renderer_width,
+                renderer_height=safe_height,
+            )
+            current_step = int(snapshot.get("current_step", 0) or 0)
+            max_steps = int(snapshot.get("max_steps", 0) or 0)
+            detail_panel_width = 42 if layout_direction == "row" else max(40, renderer_width - 8)
+            detail_content_width = _conservative_text_width(detail_panel_width, reserved=10, minimum=28)
+            status_preview_width = max(24, detail_content_width - 10)
+            current_tool = truncate_menu_text(snapshot.get("current_tool", ""), max_length=status_preview_width) or "planning"
+            backend_name = truncate_menu_text(snapshot.get("backend", ""), max_length=status_preview_width) or "default"
+            model_name = truncate_menu_text(snapshot.get("model", ""), max_length=status_preview_width) or "default"
+            scope_preview = truncate_menu_text(snapshot.get("scope_preview", ""), max_length=max(28, detail_content_width - 7)) or "n/a"
+            recent_output = [str(item) for item in snapshot.get("recent_output", [])]
+            last_result_preview = truncate_menu_text(snapshot.get("last_result_preview", ""), max_length=status_preview_width)
+            last_response_preview = truncate_menu_text(snapshot.get("last_response_preview", ""), max_length=status_preview_width)
+            stop_reason = truncate_menu_text(snapshot.get("stop_reason", ""), max_length=status_preview_width)
+            cancel_state = bool(snapshot.get("cancel_requested", False))
+            status_lines = [
+                f"Backend: {backend_name}",
+                f"Model: {model_name}",
+                f"Current tool: {current_tool}",
+                f"Scope: {scope_preview}",
+            ]
+            if stop_reason:
+                status_lines.append(f"Stop reason: {stop_reason}")
+            if last_result_preview:
+                status_lines.append(f"Last result: {last_result_preview}")
+            elif last_response_preview:
+                status_lines.append(f"Last response: {last_response_preview}")
+            activity_width = (
+                max(48, renderer_width - detail_panel_width - 10)
+                if layout_direction == "row"
+                else max(56, renderer_width - 8)
+            )
+            activity_content_width = _conservative_text_width(activity_width, reserved=10, minimum=36)
+            wrapped_status_rows = _wrapped_line_count(status_message, width=detail_content_width) + sum(
+                _wrapped_line_count(line, width=detail_content_width) for line in status_lines
+            )
+            reserved_rows = 20 + wrapped_status_rows
+            max_activity_lines = (
+                max(4, safe_height - reserved_rows)
+                if layout_direction == "column"
+                else max(8, safe_height - 10)
+            )
+            activity_lines = _recent_wrapped_output_lines(
+                recent_output,
+                width=activity_content_width,
+                max_lines=max_activity_lines,
+            )
+
+            activity_panel = Box(
+                Text("Live Agent Output", fg="#4ADE80", bold=True),
+                *[_render_thematic_text(Text, line) for line in activity_lines],
+                border=True,
+                border_style="rounded",
+                border_color="#166534",
+                background_color="#052E16",
+                padding=1,
+                gap=0,
+                flex_grow=1,
+                flex_shrink=0,
+                width=_box_width(activity_width if layout_direction == "row" else "100%"),
+            )
+            detail_panel = Box(
+                Text("Agent Status", fg="#A78BFA", bold=True),
+                Text(status_message or "Preparing autonomous assessment...", fg="#FCD34D"),
+                Text(_render_progress_meter(progress_ratio), fg="#67E8F9", bold=True),
+                Text(
+                    f"Step: {current_step}/{max_steps or '?'}"
+                    + (" • cancel requested" if cancel_state else ""),
+                    fg="#E2E8F0",
+                    bold=True,
+                ),
+                *[Text(line, fg="#94A3B8") for line in status_lines],
+                Box(
+                    Text("AI / Token Usage", fg="#F59E0B", bold=True),
+                    Text(f"Input tokens: {input_tokens}", fg="#E2E8F0"),
+                    Text(f"Output tokens: {output_tokens}", fg="#E2E8F0"),
+                    Text(f"Total tokens: {total_tokens}", fg="#4ADE80", bold=True),
+                    border=True,
+                    border_style="rounded",
+                    border_color="#92400E",
+                    background_color="#451A03",
+                    padding=1,
+                    gap=1,
+                ),
+                Box(
+                    Text("Navigation", fg="#22D3EE", bold=True),
+                    Text("Live framework and agent logs stay inside this TUI view.", fg="#CBD5E1"),
+                    Text("Press Esc/q to request a graceful stop after the current step.", fg="#CBD5E1"),
+                    Text("The final assessment summary opens after the agent completes.", fg="#CBD5E1"),
+                    border=True,
+                    border_style="rounded",
+                    border_color="#0F766E",
+                    background_color="#042F2E",
+                    padding=1,
+                    gap=1,
+                ),
+                border=True,
+                border_style="rounded",
+                border_color="#4C1D95",
+                background_color="#1E1B4B",
+                padding=1,
+                gap=1,
+                min_width=40,
+                flex_shrink=0,
+                width=_box_width(detail_panel_width if layout_direction == "row" else "100%"),
+            )
+            content_children = (
+                [activity_panel, detail_panel]
+                if layout_direction == "row"
+                else [detail_panel, activity_panel]
+            )
+
+            return Box(
+                Box(
+                    Text(lambda: f"✦ {normalize_menu_text(title)}", fg="#F472B6", bold=True),
+                    Text(lambda: normalize_menu_text(subtitle), fg="#C4B5FD"),
+                    Text(lambda: normalize_menu_text(prompt), fg="#67E8F9"),
+                    border=True,
+                    border_style="rounded",
+                    border_color="#7C3AED",
+                    background_color="#1E1B4B",
+                    padding=1,
+                    gap=1,
+                ),
+                Box(
+                    *content_children,
+                    flex_direction=layout_direction,
+                    gap=1,
+                    flex_grow=1,
+                    align_items="stretch",
+                ),
+                Box(
+                    Text(lambda: normalize_menu_text(footer), fg="#CBD5E1"),
+                    Text(
+                        lambda: f"Agent → step {current_step}/{max_steps or '?'} • {total_tokens} tokens",
+                        fg="#4ADE80",
+                        bold=True,
+                    ),
+                    border=True,
+                    border_style="rounded",
+                    border_color="#475569",
+                    background_color="#020617",
+                    padding=1,
+                    flex_direction="row",
+                    justify_content="space-between",
+                    gap=2,
+                ),
+                padding=1,
+                gap=1,
+                background_color="#020617",
+            )
+
         total_scanned = int(snapshot.get("total_scanned", 0) or 0)
         total_hosts = int(snapshot.get("total_hosts", 0) or 0)
         live_count = int(snapshot.get("live_count", 0) or 0)
         unresponsive_count = int(snapshot.get("unresponsive_count", 0) or 0)
         elapsed_seconds = float(snapshot.get("elapsed_seconds", 0.0) or 0.0)
-        status_message = normalize_menu_text(snapshot.get("status_message", "Preparing scan..."))
         recent_live = [str(item) for item in snapshot.get("recent_live", [])][:12]
         recent_unresponsive = [str(item) for item in snapshot.get("recent_unresponsive", [])][:12]
         summary_lines = [
@@ -1055,6 +2012,18 @@ async def _render_opentui_progress_display(
             Text(f"Responsive: {live_count}", fg="#4ADE80"),
             Text(f"Unresponsive: {unresponsive_count}", fg="#F87171"),
             *[Text(line, fg="#94A3B8") for line in summary_lines],
+            Box(
+                Text("AI / Token Usage", fg="#F59E0B", bold=True),
+                Text(f"Input tokens: {input_tokens}", fg="#E2E8F0"),
+                Text(f"Output tokens: {output_tokens}", fg="#E2E8F0"),
+                Text(f"Total tokens: {total_tokens}", fg="#4ADE80", bold=True),
+                border=True,
+                border_style="rounded",
+                border_color="#92400E",
+                background_color="#451A03",
+                padding=1,
+                gap=1,
+            ),
             Box(
                 Text("Navigation", fg="#22D3EE", bold=True),
                 Text("Watch responsive and unresponsive hosts update live.", fg="#CBD5E1"),
@@ -1153,7 +2122,8 @@ def run_opentui_progress_display(
         cancel=cancel,
     )
     try:
-        return asyncio.run(coro)
+        with _opentui_render_session():
+            return asyncio.run(coro)
     finally:
         coro.close()
 
@@ -1425,7 +2395,8 @@ def run_opentui_multi_select(
         footer=footer,
     )
     try:
-        value = asyncio.run(coro)
+        with _opentui_render_session():
+            value = asyncio.run(coro)
         if value is None and cancel_raises is not None:
             raise cancel_raises()
         return value
@@ -1458,7 +2429,8 @@ def run_opentui_menu(
     )
     coro = _render_opentui_menu(model)
     try:
-        selected = asyncio.run(coro)
+        with _opentui_render_session():
+            selected = asyncio.run(coro)
         if selected is None and model.cancelled and cancel_raises is not None:
             raise cancel_raises()
         return selected

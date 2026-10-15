@@ -14,6 +14,9 @@ class MobileNucleiMixin:
     INLINE_NAME_COL = 44
     INLINE_WRAP_WIDTH = 108
 
+    # Set by the host class __init__; declared here so the mixin type-checks.
+    _nuclei_templates_synced: bool
+
     @staticmethod
     def _condense_result_path(path_value: str) -> str:
         normalized = str(path_value or "").strip().replace("\\", "/")

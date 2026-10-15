@@ -5,9 +5,9 @@ Uses Python's built-in ipaddress module for IP/CIDR validation instead of
 hand-rolled regex, giving correct IPv4 + IPv6 support with less code.
 """
 
-import re
-import os
 import ipaddress
+import os
+import re
 
 
 class Validator:

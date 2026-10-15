@@ -2,6 +2,38 @@
 
 All notable project changes should be recorded in this file.
 
+## 2026-10-15
+
+### Security
+- Confined the agent `inspect_output` tool to the run workspace and added a sensitive-filename deny-list (`.env`, credentials, private keys, keystores), closing an arbitrary-file-read path that fed contents into third-party model context.
+- Added an SSRF guard to `http_fetch` and `tls_inspect`: loopback, private, link-local, reserved, multicast and cloud-metadata targets are refused, redirects are followed manually so every hop is re-validated, and `EN3L_AGENT_ALLOW_PRIVATE_FETCH=1` provides an explicit operator override for internal assessments.
+- Fenced all tool output in model history as explicitly untrusted data so injected text inside scanned artifacts cannot steer tool selection.
+- Flipped `auto_dispatch` to opt-in (`false`) so unattended follow-up scans must be explicitly enabled.
+- Added `utils/shared/redaction.py` and routed every AI egress through it: credential-shaped values are masked, host addresses are truncated to their network prefix for role inference, and password analysis now transmits shape descriptors plus aggregate statistics instead of plaintext credentials. `EN3L_AI_EGRESS_ALLOW_RAW=1` is the documented opt-out for local backends.
+- Child assessment subprocesses now receive a minimal allow-listed environment plus only the active backend's API key, instead of a full copy of `os.environ`.
+- The Hermes runtime overlay is created with `mkdtemp` (mode 0700) rather than a predictable `/tmp` path holding `config.yaml`, `.env` and `auth.json`.
+
+### Fixed
+- `password_module.generate_password_list_from_hashes` now raises `MissingRequiredFileError` when either input is absent, instead of calling `open(None)`.
+- `reset_class_states` on the internal, mobile and vulnerability domains was a `@classmethod` writing class attributes, so calling it on a live instance was a no-op. Replaced with instance-level `reset_state()` plus a delegating deprecated shim.
+- AI backend token accounting carried the cumulative total on every `BackendResponse`, so per-call consumers double-counted; responses now carry the per-call delta while `get_token_usage()` stays cumulative. Gemini now reports usage from `usage_metadata` (previously always zero).
+- Credential testing resets `tested_accounts` per run, so a second run no longer skips every previously-tested account.
+- `normalize_domain` only strips a leading URL scheme; the previous global `str.replace()` corrupted domains such as `httpbin.org`.
+- The Hermes CLI fallback builds an argv list instead of a shell string split with POSIX quoting, which had mangled prompts containing quotes or newlines.
+- Corrected twelve annotations that used the builtin `callable` function as a type.
+
+### Changed
+- Added `pyproject.toml` project metadata with direct runtime dependencies, `dev`/`openai`/`gemini` optional extras, and coverage configuration.
+- Configured mypy and brought the codebase to zero type errors across 121 source files, with the duck-typed mixin `attr-defined` baseline documented in `pyproject.toml`.
+- CI now runs ruff, mypy, and the test suite with coverage, and uploads the coverage report.
+- Resolved all ruff findings (55 import-order issues).
+
+### Validation
+- Full suite: `351 passed` (up from 303), via `.venv` with `PYTHONPATH=.`.
+- `ruff check agent domains handlers utils scripts tests main.py` — clean.
+- `python -m mypy` — `Success: no issues found in 121 source files`.
+- Added `tests/test_redaction.py` and `tests/test_regression_fixes.py` covering the redaction rules, SSRF refusal, workspace containment, child-process environment, token-accounting deltas, domain normalization and the Hermes argv fix.
+
 ## 2026-06-19
 
 ### Added

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 
 from handlers.helper_handler import HelpHandler
 from handlers.navigation import BackToMainMenu, BackToPreviousMenu
@@ -13,6 +14,7 @@ from handlers.opentui_menu import (
 from handlers.screen import ScreenHandler
 from handlers.user_flow_mixin import UserFlowMixin
 from utils.shared import Config, DomainError
+from utils.shared.project_meta import PROJECT_NAME, PROJECT_TAGLINE
 
 
 class UserHandler(UserFlowMixin, Config, ScreenHandler):
@@ -24,6 +26,7 @@ class UserHandler(UserFlowMixin, Config, ScreenHandler):
         "external": "Recon, screenshots, takeover checks, probing, ports, and nuclei phases",
         "va": "Nessus/Rapid7 import, filtering, and executive vulnerability reporting",
         "password": "Password list generation and credential testing against supported protocols",
+        "agent": "Autonomous AI agent — describe a target and let En3L orchestrate the assessment",
         "exit": "Close the framework",
         "help": "Show the quick-start guide and module usage examples",
     }
@@ -33,24 +36,25 @@ class UserHandler(UserFlowMixin, Config, ScreenHandler):
         "external": "External attack surface mapping",
         "va": "Report triage and vulnerability analysis",
         "password": "Credential and password workflows",
+        "agent": "AI-driven autonomous pentest orchestration",
         "exit": "Leave the framework",
         "help": "Operator quick-start",
     }
 
-    def __init__(self, helper_instance: HelpHandler, command_instance: callable) -> None:
+    def __init__(self, helper_instance: HelpHandler, command_instance: Any) -> None:
         super().__init__()
-        self.default_test_domains = []
+        self.default_test_domains: list[str] = []
         self.not_valid_domain = False
         self.domain = ""
-        self.domain_variables = ""
+        self.domain_variables: Any = ""
         self.OPTIONS = self.set_test_options()
         self.helper_ = helper_instance
         self.command_ = command_instance
         self.debug = False
-        self.menu_state = {}
+        self.menu_state: dict[str, dict] = {}
         self.formatted_question = (
-            f"\n{self.BOLD}{self.HIGHLIGHT}Pyth0n-P3nt3st-Scripts{self.ENDC}\n"
-            f"{self.MUTED}Choose a workflow to begin. Type 'help' for the guided overview.{self.ENDC}\n"
+            f"\n{self.BOLD}{self.HIGHLIGHT}{PROJECT_NAME}{self.ENDC}\n"
+            f"{self.MUTED}{PROJECT_TAGLINE}. Choose a workflow to begin. Type 'help' for the guided overview.{self.ENDC}\n"
             f"{self.OPTIONS}\n"
             f"[Type '{self.BOLD}help{self.ENDC}' for info, or a number to choose a test domain]...\n "
         )
@@ -192,11 +196,11 @@ class UserHandler(UserFlowMixin, Config, ScreenHandler):
         """Interact with the user to gather the target test domain."""
         ensure_opentui_menu_enabled(context="the main interactive workflow menu")
         selected = run_opentui_menu(
-            title="Pyth0n-P3nt3st-Scripts",
+            title=PROJECT_NAME,
             prompt="Choose a workflow to begin. Each entry includes a quick summary.",
             options=self._build_main_menu_options(),
             footer="↑/↓ or j/k navigate • number keys jump • Enter selects • Esc redraws the main menu",
-            subtitle="Guided security workflows with richer module context and keyboard-first navigation",
+            subtitle=f"{PROJECT_TAGLINE} with richer module context and keyboard-first navigation",
             cancel_raises=BackToMainMenu,
         )
         if selected is None:
@@ -211,6 +215,7 @@ class UserHandler(UserFlowMixin, Config, ScreenHandler):
             "mobile": self.mobile_ui_handler,
             "va": self.va_ui_handler,
             "password": self.password_ui_handler,
+            "agent": self.agent_ui_handler,
             "exit": self.exit_program,
             "help": self.help_me,
         }

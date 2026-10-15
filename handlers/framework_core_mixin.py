@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from typing import Any
 
 from utils.shared.ai_assistant import PentestAI
 from utils.shared.commands import Commands
@@ -51,6 +52,7 @@ class FrameworkCoreMixin:
             return domain_cache[domain_key]
 
         try:
+            domain_obj: Any
             if domain_key == "vulnerability":
                 from domains.vulnerability_module import VulnerabilityAnalysis
 

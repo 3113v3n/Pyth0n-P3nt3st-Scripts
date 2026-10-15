@@ -500,11 +500,124 @@ class UserFlowMixin(FileHandler):
                                 "description": "Continue from a saved unresponsive-hosts artifact.",
                                 "aliases": ("r",),
                             },
+                            {
+                                "value": "attack-paths",
+                                "label": "Attack-Path Analysis",
+                                "description": "Correlate Nmap evidence with optional VA data to rank high-impact follow-on paths.",
+                                "aliases": ("a",),
+                            },
                         ],
                     )
                     state.pop("resume_requires_manual", None)
                     step += 1
                     continue
+
+                if state["action"] == "attack-paths":
+                    if step == 1:
+                        nmap_files = state.setdefault("nmap_files", [])
+                        nmap_files.append(
+                            self.get_file_path(
+                                "\n[-] Enter the path to your Nmap result file (XML, GNMAP, or normal text)\n",
+                                self.isfile_and_exists,
+                                require_file=True,
+                            )
+                        )
+                        add_another = self.prompt_for_choice(
+                            title="Internal",
+                            prompt="Add another Nmap result file to this attack-path analysis run?",
+                            choices=[
+                                {
+                                    "value": "yes",
+                                    "label": "Yes",
+                                    "description": "Include another Nmap artifact containing additional hosts or services.",
+                                    "aliases": ("y",),
+                                },
+                                {
+                                    "value": "no",
+                                    "label": "No",
+                                    "description": "Continue with the currently selected Nmap evidence.",
+                                    "aliases": ("n",),
+                                },
+                            ],
+                            default="no",
+                        )
+                        if add_another in {"yes", "y"}:
+                            continue
+                        step += 1
+                        continue
+
+                    if step == 2:
+                        correlate_va = self.prompt_for_choice(
+                            title="Internal",
+                            prompt="Do you want to correlate the Nmap evidence with a VA scan/report file now?",
+                            choices=[
+                                {
+                                    "value": "yes",
+                                    "label": "Yes",
+                                    "description": "Improve prioritization with existing vulnerability-analysis evidence.",
+                                    "aliases": ("y",),
+                                },
+                                {
+                                    "value": "no",
+                                    "label": "No",
+                                    "description": "Run attack-path analysis from Nmap evidence only.",
+                                    "aliases": ("n",),
+                                },
+                            ],
+                            default="yes",
+                        )
+                        state["include_va"] = correlate_va in {"yes", "y"}
+                        if not state["include_va"]:
+                            state["va_files"] = []
+                            step = 4
+                            continue
+                        step += 1
+                        continue
+
+                    if step == 3:
+                        va_files = state.setdefault("va_files", [])
+                        va_files.append(
+                            self.get_file_path(
+                                "\n[-] Enter the path to your VA scan/report file for correlation\n",
+                                self.isfile_and_exists,
+                                require_file=True,
+                            )
+                        )
+                        add_another = self.prompt_for_choice(
+                            title="Internal",
+                            prompt="Add another VA scan/report file to this correlation run?",
+                            choices=[
+                                {
+                                    "value": "yes",
+                                    "label": "Yes",
+                                    "description": "Correlate another VA artifact covering more hosts or findings.",
+                                    "aliases": ("y",),
+                                },
+                                {
+                                    "value": "no",
+                                    "label": "No",
+                                    "description": "Continue with the currently selected VA evidence.",
+                                    "aliases": ("n",),
+                                },
+                            ],
+                            default="no",
+                        )
+                        if add_another in {"yes", "y"}:
+                            continue
+                        step += 1
+                        continue
+
+                    state["output"] = self.get_output_filename(
+                        "\n[+] Please enter the attack-path report filename: "
+                    )
+                    result = {
+                        "action": "attack-paths",
+                        "nmap_files": list(state.get("nmap_files", [])),
+                        "va_files": list(state.get("va_files", [])),
+                        "output": state["output"],
+                    }
+                    self.domain_variables = result
+                    return result
 
                 if state["action"] == "scan":
                     if step == 1:
@@ -616,6 +729,264 @@ class UserFlowMixin(FileHandler):
                 raise
             except Exception as error:
                 self.print_error_message(message="An error occurred", exception_error=error)
+
+    # Per-backend model options surfaced in the TUI picker
+    _AGENT_BACKEND_MODELS: dict[str, list[dict]] = {
+        "anthropic": [
+            {"value": "claude-opus-4-6",          "label": "Claude Opus 4.6",   "description": "Most capable — best for complex multi-step reasoning"},
+            {"value": "claude-sonnet-4-6",         "label": "Claude Sonnet 4.6", "description": "Balanced speed and capability"},
+            {"value": "claude-haiku-4-5-20251001", "label": "Claude Haiku 4.5",  "description": "Fastest and most economical"},
+        ],
+        "openai": [],  # populated dynamically from codex config at runtime
+        "deepseek": [
+            {"value": "deepseek-chat",     "label": "DeepSeek Chat",      "description": "General purpose — strong at code"},
+            {"value": "deepseek-reasoner", "label": "DeepSeek Reasoner",  "description": "Extended chain-of-thought (R1)"},
+        ],
+        "gemini": [
+            {"value": "gemini-1.5-pro",   "label": "Gemini 1.5 Pro",   "description": "Largest context window, strong reasoning"},
+            {"value": "gemini-1.5-flash", "label": "Gemini 1.5 Flash", "description": "Faster and cheaper"},
+        ],
+        "ollama": [
+            {"value": "llama3.1",  "label": "Llama 3.1",  "description": "Meta Llama 3.1 (local)"},
+            {"value": "mistral",   "label": "Mistral",    "description": "Mistral 7B (local)"},
+            {"value": "codellama", "label": "CodeLlama",  "description": "Code-optimised Llama (local)"},
+        ],
+        "hermes": [
+            {"value": "hermes-agent", "label": "Hermes Agent", "description": "Route through local Hermes runtime"},
+        ],
+    }
+
+    def agent_ui_handler(self) -> dict:
+        """Collect backend, model, modules, and scope for the En3L agent."""
+        from handlers.navigation import BackToMainMenu
+        from utils.shared.agent_config import AgentConfig
+
+        cfg = AgentConfig.load()
+        state = self._get_menu_state("agent")
+        step = state.get("step", 0)
+
+        while True:
+            try:
+                # ── Step 0: Backend selection ────────────────────────────────
+                if step == 0:
+                    # Only offer backends that are ready to use in the current environment.
+                    _ALL_BACKENDS = [
+                        {
+                            "value": "anthropic",
+                            "label": "Anthropic Claude",
+                            "description": "Claude Opus/Sonnet/Haiku via Anthropic API",
+                            "aliases": ("a",),
+                        },
+                        {
+                            "value": "openai",
+                            "label": "OpenAI / Azure",
+                            "description": "GPT models via OpenAI or Azure (reads ~/.codex/config.toml)",
+                            "aliases": ("o",),
+                        },
+                        {
+                            "value": "hermes",
+                            "label": "Hermes Agent",
+                            "description": "Route through the local Hermes runtime and configured provider bridge",
+                            "aliases": ("h",),
+                        },
+                        {
+                            "value": "deepseek",
+                            "label": "DeepSeek",
+                            "description": "DeepSeek-V3 / R1 via DeepSeek API",
+                            "aliases": ("d",),
+                        },
+                        {
+                            "value": "gemini",
+                            "label": "Gemini",
+                            "description": "Google Gemini via GEMINI_API_KEY",
+                            "aliases": ("g",),
+                        },
+                        {
+                            "value": "ollama",
+                            "label": "Ollama (local)",
+                            "description": "Any local model via Ollama — no API key required",
+                            "aliases": ("l",),
+                        },
+                    ]
+                    available = [
+                        b for b in _ALL_BACKENDS
+                        if self._agent_has_credentials(str(b["value"]))
+                    ]
+                    if not available:
+                        self.print_error_message(
+                            "No AI backends are configured. Set an API key env var "
+                            "(ANTHROPIC_API_KEY, AZURE_OPENAI_API_KEY, etc.) and try again."
+                        )
+                        raise BackToMainMenu
+
+                    # Default to first available backend, or the one that was previously configured
+                    default_backend = cfg.backend if self._agent_has_credentials(cfg.backend) else available[0]["value"]
+                    state["backend"] = self.prompt_for_choice(
+                        title="En3L Agent — Backend",
+                        prompt="Choose the AI backend for this assessment. (Only ready backends are shown.)",
+                        choices=available,
+                        default=default_backend,
+                    )
+                    step = 1
+                    continue
+
+                # ── Step 1: Model selection ──────────────────────────────────
+                if step == 1:
+                    backend = state.get("backend", cfg.backend)
+                    model_choices = list(self._AGENT_BACKEND_MODELS.get(backend, []))
+
+                    # For openai/azure: read actual deployment names from codex config
+                    if backend == "openai":
+                        from utils.shared.agent_config import _load_codex_openai_config
+                        codex = _load_codex_openai_config()
+                        if codex.get("model"):
+                            codex_model = codex["model"]
+                            codex_provider = codex.get("provider", "azure").title()
+                            model_choices = [
+                                {"value": codex_model, "label": f"{codex_model}  ({codex_provider})",
+                                 "description": f"Active deployment in {codex_provider} — from ~/.codex/config.toml"},
+                                {"value": "gpt-4o",        "label": "gpt-4o",        "description": "Standard GPT-4o (must be deployed on your endpoint)"},
+                                {"value": "gpt-4-turbo",   "label": "gpt-4-turbo",   "description": "GPT-4 Turbo"},
+                                {"value": "gpt-3.5-turbo", "label": "gpt-3.5-turbo", "description": "Fast and economical"},
+                            ]
+
+                    if not model_choices:
+                        # Hermes or unknown — skip model picker
+                        state["model"] = cfg.models.get(backend, cfg.model)
+                        step = 2
+                        continue
+
+                    default_model = (
+                        model_choices[0]["value"] if backend == "openai"
+                        else cfg.models.get(backend, model_choices[0]["value"])
+                    )
+                    state["model"] = self.prompt_for_choice(
+                        title=f"En3L Agent — Model ({backend})",
+                        prompt="Choose the model to use for this assessment.",
+                        choices=model_choices,
+                        default=default_model,
+                    )
+                    step = 2
+                    continue
+
+                # ── Step 2: Module selection ─────────────────────────────────
+                if step == 2:
+                    # Reload config with newly selected backend so enabled-map is accurate
+                    import os
+                    os.environ["PENTEST_AI_BACKEND"] = state.get("backend", cfg.backend)
+                    os.environ["PENTEST_AI_MODEL"]   = state.get("model", cfg.model)
+                    cfg2 = AgentConfig.load()
+
+                    enabled_modules = [
+                        module_name
+                        for module_name in ("mobile", "internal", "external", "va", "password")
+                        if cfg2.is_module_enabled(module_name)
+                    ]
+                    disabled_modules = [
+                        module_name
+                        for module_name in ("mobile", "internal", "external", "va", "password")
+                        if module_name not in enabled_modules
+                    ]
+
+                    module_choice = self.prompt_for_choice(
+                        title="En3L Agent — Modules",
+                        prompt=(
+                            "Which assessment modules should the agent run? "
+                            f"Enabled now: {', '.join(enabled_modules) or 'none'}."
+                            + (
+                                f" Disabled by config: {', '.join(disabled_modules)}."
+                                if disabled_modules
+                                else ""
+                            )
+                        ),
+                        choices=[
+                            {"value": "all",      "label": "All Modules",    "description": "Agent selects the right modules for your scope (recommended)", "aliases": ("a",)},
+                            {"value": "mobile",   "label": "Mobile only",    "description": "Static APK / IPA assessment",                                   "aliases": ("m",)},
+                            {"value": "internal", "label": "Internal only",  "description": "Internal network pentest",                                       "aliases": ("i",)},
+                            {"value": "external", "label": "External only",  "description": "External recon and web assessment",                              "aliases": ("e",)},
+                            {"value": "va",       "label": "VA only",        "description": "Vulnerability assessment — Nessus / CSV reports",               "aliases": ("v",)},
+                        ],
+                        default="all",
+                    )
+                    state["modules"] = module_choice
+                    step = 3
+                    continue
+
+                # ── Step 3: Scope input ──────────────────────────────────────
+                if step == 3:
+                    backend = state.get("backend", cfg.backend)
+                    model   = state.get("model",   cfg.model)
+                    key_ok  = self._agent_has_credentials(backend)
+
+                    if not key_ok:
+                        self.print_error_message(
+                            f"No credentials found for '{backend}'. "
+                            f"Set the matching API key env var and try again."
+                        )
+                        raise BackToMainMenu
+
+                    import os
+                    os.environ["PENTEST_AI_BACKEND"] = backend
+                    os.environ["PENTEST_AI_MODEL"] = model
+                    cfg_selected = AgentConfig.load()
+
+                    scope = self.get_user_input(
+                        "\n[+] En3L Agent target scope\n"
+                        f"    backend: {backend}   model: {model}   auth: {'✓ ready' if key_ok else '✗ missing'}\n"
+                        "    Examples:\n"
+                        "      Mobile APK at /path/app.apk, target AppName\n"
+                        "      Internal subnet 10.0.0.0/24\n"
+                        "      External domain example.com\n\n"
+                        "    Scope: "
+                    )
+
+                    module_choice = state.get("modules", "all")
+                    active_modules = (
+                        [module_choice]
+                        if module_choice != "all"
+                        else [
+                            module_name
+                            for module_name in ("mobile", "internal", "external", "va", "password")
+                            if cfg_selected.is_module_enabled(module_name)
+                        ]
+                    )
+
+                    # Clear step state so next run starts fresh
+                    state.pop("step", None)
+
+                    return {
+                        "scope":   scope,
+                        "modules": active_modules,
+                        "backend": backend,
+                        "model":   model,
+                    }
+
+            except BackToMainMenu:
+                state["step"] = max(0, step - 1)
+                if step == 0:
+                    raise
+                step = state["step"]
+                continue
+
+    @staticmethod
+    def _agent_has_credentials(backend: str) -> bool:
+        """Return True when a usable credential exists for *backend*."""
+        import os
+
+        from utils.shared.agent_config import AgentConfig
+        cfg = AgentConfig.load()
+        if backend == "anthropic":
+            return bool(cfg.api_key or cfg.auth_token)
+        if backend == "ollama":
+            return True  # no key needed
+        if backend == "hermes":
+            return True  # keys managed by Hermes
+        env_map = {
+            "openai":   ("OPENAI_API_KEY", "AZURE_OPENAI_API_KEY"),
+            "deepseek": ("DEEPSEEK_API_KEY",),
+            "gemini":   ("GEMINI_API_KEY",),
+        }
+        return any(os.environ.get(k) for k in env_map.get(backend, ()))
 
     @staticmethod
     def exit_program():

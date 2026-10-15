@@ -10,9 +10,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from utils.shared.commands import Commands
+
 from .external_constants import SAFE_GOWITNESS_THREADS
 from .tooling import available_name
-
 
 GOWITNESS_BIN = "gowitness"
 

@@ -37,9 +37,23 @@ class DisplayHandler(Bcolors):
     def stdout_suppressed(cls) -> bool:
         return bool(DisplayHandler._stdout_suppressed)
 
+    @staticmethod
+    def _opentui_render_active() -> bool:
+        try:
+            from handlers.opentui_menu import _opentui_render_active
+
+            return bool(_opentui_render_active())
+        except Exception:
+            return False
+
+    @classmethod
+    def terminal_output_captured(cls) -> bool:
+        """Return True when terminal writes should stay inside the shared TUI transcript."""
+        return cls.stdout_suppressed() or cls._opentui_render_active()
+
     @classmethod
     def _emit_message(cls, message: str, *, flush: bool = False) -> None:
-        if not cls.stdout_suppressed():
+        if not cls.terminal_output_captured():
             if flush:
                 print(message, flush=True)
             else:

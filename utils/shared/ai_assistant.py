@@ -1,33 +1,29 @@
 """
-ai_assistant.py — Claude AI integration for the pentest framework.
+ai_assistant.py — Multi-backend AI integration for the En3L pentest framework.
 
-PentestAI wraps the Anthropic Python SDK and exposes domain-specific analysis
-methods that each framework module can call to enrich its output:
+PentestAI provides domain-specific analysis methods for each module. The active
+AI provider is resolved from config/agent.yaml (or PENTEST_AI_BACKEND env var)
+through the pluggable backend registry in utils/shared/ai_backends/.
 
-  • VA module     — executive summary of vulnerability findings + false-positive flags
-  • Mobile module — classify hardcoded strings as genuinely sensitive or benign
-  • Password module — identify password policy weaknesses from cracked patterns
-  • Internal module — suggest likely host roles from discovered IP ranges
+Supported backends: anthropic | openai | deepseek | ollama | gemini | hermes
 
 Usage
 -----
-The assistant is enabled by default when the ANTHROPIC_API_KEY environment
-variable is set. Pass --no-ai to main.py to disable it.
-
     from utils.shared.ai_assistant import PentestAI
 
     ai = PentestAI()
     summary = ai.summarize_vulnerabilities(vuln_dataframe)
 
-All methods degrade gracefully: if the API key is absent or a call fails, they
-return a plain-text placeholder so the rest of the workflow is not interrupted.
+All methods degrade gracefully when the backend is unavailable.
 """
 
 from __future__ import annotations
 
-import importlib
-import os
+import json
 import textwrap
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 try:
     import pandas as pd
@@ -35,79 +31,267 @@ try:
 except ImportError:
     _PANDAS_AVAILABLE = False
 
+from utils.shared.redaction import (
+    apply_egress_redaction,
+    password_policy_summary,
+    redact_ip_addresses,
+    redact_secrets,
+    shape_password_sample,
+)
 
-# Default model — the most capable Claude model as of the knowledge cutoff.
+if TYPE_CHECKING:
+    from utils.shared.ai_backends.base import BaseBackend
+
+
 DEFAULT_MODEL = "claude-opus-4-6"
-# Hard cap on tokens sent to the API to avoid runaway costs on large datasets.
-MAX_CONTEXT_CHARS = 8_000
 
 
 class PentestAI:
-    """Claude-powered analysis assistant for pentest framework modules.
+    """Multi-backend AI assistant for pentest framework modules.
 
     Attributes:
-        model:    Anthropic model ID to use for all requests.
-        enabled:  False if the API key is missing — methods return placeholders.
+        model:    Model identifier used for all requests.
+        backend:  Active backend name (anthropic | openai | deepseek | ...).
+        enabled:  False when the backend could not be initialised.
     """
 
     def __init__(self, model: str = DEFAULT_MODEL) -> None:
-        self.model = model
-        self._client = None
+        self._backend: "BaseBackend | None" = None
         self.startup_notice: tuple[str, str] | None = None
 
         try:
-            anthropic_module = importlib.import_module("anthropic")
-        except ImportError:
+            from utils.shared.agent_config import AgentConfig
+            from utils.shared.ai_backends import load_backend
+            cfg = AgentConfig.load()
+            # Allow caller-supplied model to override config
+            if model != DEFAULT_MODEL:
+                cfg = AgentConfig.load()
+                cfg = type(cfg)(**{**cfg.__dict__, "_raw": cfg._raw, "model": model})  # type: ignore[call-arg]
+            self._cfg = cfg
+            self.model   = cfg.model
+            self.backend = cfg.backend
+            self._backend = load_backend(cfg)
+            self.enabled = True
+        except Exception as exc:
+            self._cfg    = None  # type: ignore[assignment]
+            self.model   = model
+            self.backend = "anthropic"
+            self.enabled = False
             self.startup_notice = (
                 "warning",
-                "[AI] anthropic package not installed. Run `pip install anthropic` to enable AI features.",
+                f"[AI] Backend initialisation failed: {exc}",
             )
-            self.enabled = False
-            return
 
-        api_key = os.environ.get("ANTHROPIC_API_KEY")
-        if not api_key:
-            self.startup_notice = (
-                "warning",
-                "[AI] ANTHROPIC_API_KEY environment variable not set. AI features are disabled. Export the key to enable them.",
-            )
-            self.enabled = False
-            return
-
-        self._client = anthropic_module.Anthropic(api_key=api_key)
-        self.enabled = True
+        # Hermes bridge kept for export_runtime_context compatibility
+        self._hermes_bridge = None
+        self._hermes_runtime_summary: dict | None = None
+        if self.enabled and self.backend == "hermes":
+            try:
+                from utils.shared.hermes_bridge import HermesBridge
+                self._hermes_bridge = HermesBridge()
+                self._hermes_runtime_summary = self._hermes_bridge.describe_local_runtime()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Core API call
     # ------------------------------------------------------------------
 
     def _ask(self, system_prompt: str, user_content: str) -> str:
-        """Send a single-turn message to Claude and return the response text.
+        """Dispatch a single-turn request through the active backend.
 
-        Args:
-            system_prompt: Instructions that define Claude's role and constraints.
-            user_content:  The actual question or data to analyze.
-
-        Returns:
-            Claude's response as a plain string, or an error placeholder.
+        SECURITY: every prompt funnels through here, so this is where egress
+        redaction is enforced. Credential-shaped values are masked before the
+        text leaves the process unless EN3L_AI_EGRESS_ALLOW_RAW=1 is set.
         """
-        if not self.enabled or self._client is None:
-            return "[AI features disabled — set ANTHROPIC_API_KEY to enable]"
-
-        # Truncate very long inputs to stay within practical limits.
-        if len(user_content) > MAX_CONTEXT_CHARS:
-            user_content = user_content[:MAX_CONTEXT_CHARS] + "\n...[truncated]"
-
+        if not self.enabled or self._backend is None:
+            return "[AI features disabled — configure the selected backend to enable]"
+        safe_content = apply_egress_redaction(user_content)
         try:
-            message = self._client.messages.create(
-                model=self.model,
-                max_tokens=1024,
-                system=system_prompt,
-                messages=[{"role": "user", "content": user_content}],
+            return self._backend.ask(
+                system_prompt,
+                safe_content,
+                max_tokens=getattr(self._cfg, "max_response_tokens", 1024) if self._cfg else 1024,
             )
-            return message.content[0].text
-        except Exception as error:
-            return f"[AI analysis unavailable: {error}]"
+        except Exception as exc:
+            return f"[AI analysis unavailable: {exc}]"
+
+    def get_token_usage_snapshot(self) -> dict[str, int]:
+        backend = getattr(self, "_backend", None)
+        if backend is not None:
+            usage = backend.get_token_usage()
+            return {
+                "input_tokens":  usage.get("input_tokens", 0),
+                "output_tokens": usage.get("output_tokens", 0),
+                "total_tokens":  usage.get("total_tokens", 0),
+            }
+        fallback_usage = getattr(self, "token_usage", None) or {}
+        return {
+            "input_tokens": int(fallback_usage.get("input_tokens", 0) or 0),
+            "output_tokens": int(fallback_usage.get("output_tokens", 0) or 0),
+            "total_tokens": int(fallback_usage.get("total_tokens", 0) or 0),
+        }
+
+    def get_runtime_summary_snapshot(self) -> dict:
+        summary: dict = {"backend": self.backend, "model": self.model}
+        hermes_runtime_summary = getattr(self, "_hermes_runtime_summary", None)
+        backend = getattr(self, "_backend", None)
+        if hermes_runtime_summary:
+            summary["hermes_runtime"] = dict(hermes_runtime_summary)
+        if backend is not None:
+            summary["token_usage"] = backend.get_token_usage()
+        return summary
+
+    def export_runtime_context(self, workspace: str | Path) -> str | None:
+        hermes_bridge = getattr(self, "_hermes_bridge", None)
+        if self.backend != "hermes" or hermes_bridge is None:
+            return None
+        return hermes_bridge.export_runtime_summary(str(workspace))
+
+    @staticmethod
+    def _has_attack_path_inputs(generated_outputs: list[object]) -> bool:
+        for value in list(generated_outputs or []):
+            name = Path(str(value or "")).name.lower()
+            if not name:
+                continue
+            if name.endswith((".xml", ".gnmap")) or "nmap" in name:
+                return True
+        return False
+
+    @staticmethod
+    def _candidate_attack_path_files(generated_outputs: list[object]) -> list[str]:
+        candidates: list[str] = []
+        for value in list(generated_outputs or []):
+            text = str(value or "").strip()
+            if not text:
+                continue
+            name = Path(text).name.lower()
+            if name.endswith((".xml", ".gnmap")) or "nmap" in name:
+                if text not in candidates:
+                    candidates.append(text)
+        return candidates
+
+    @staticmethod
+    def _candidate_va_files(generated_outputs: list[object]) -> list[str]:
+        candidates: list[str] = []
+        for value in list(generated_outputs or []):
+            text = str(value or "").strip()
+            if not text:
+                continue
+            lower = text.lower()
+            if lower.endswith((".nessus", ".csv", ".xml")):
+                if text not in candidates:
+                    candidates.append(text)
+        return candidates
+
+    @staticmethod
+    def recommend_follow_up_actions(current_module: str, runtime_payload: dict | None = None) -> list[dict[str, object]]:
+        runtime_payload = dict(runtime_payload or {})
+        generated_outputs = runtime_payload.get("generated_outputs") or []
+        attack_path_files = PentestAI._candidate_attack_path_files(list(generated_outputs))
+        va_files = PentestAI._candidate_va_files(list(generated_outputs))
+        internal_actions = [
+            {
+                "module": "va",
+                "type": "correlate-findings",
+                "confidence": 0.81,
+                "reason": "Bring vulnerability evidence into the internal host context for prioritization.",
+            },
+        ]
+        if PentestAI._has_attack_path_inputs(list(generated_outputs)):
+            internal_actions.insert(
+                0,
+                {
+                    "module": "internal",
+                    "type": "attack-path-analysis",
+                    "confidence": 0.9,
+                    "reason": "Use the newly discovered host inventory to rank internal attack paths.",
+                    "dispatch_payload": {
+                        "module": "internal",
+                        "use_args": True,
+                        "action": "attack-paths",
+                        "nmap_files": attack_path_files,
+                        "va_files": va_files,
+                        "output": "en3l_internal_attack_paths.md",
+                    },
+                    "auto_dispatch": bool(attack_path_files),
+                },
+            )
+        recommendations = {
+            "internal": internal_actions,
+            "external": [
+                {
+                    "module": "va",
+                    "type": "validate-exposures",
+                    "confidence": 0.77,
+                    "reason": "Correlate reconnaissance/probe results with vulnerability reporting for exposed services.",
+                },
+                {
+                    "module": "external",
+                    "type": "manual-review",
+                    "confidence": 0.58,
+                    "reason": "Review screenshots, takeover checks, and URLs to pick the most promising targets.",
+                },
+            ],
+            "va": [
+                {
+                    "module": "external",
+                    "type": "validate-internet-surface",
+                    "confidence": 0.68,
+                    "reason": "Validate whether the highest-risk findings are reachable from the external surface.",
+                },
+                {
+                    "module": "internal",
+                    "type": "validate-lateral-risk",
+                    "confidence": 0.66,
+                    "reason": "Use the VA output to drive internal attack-path prioritization.",
+                },
+            ],
+            "mobile": [
+                {
+                    "module": "mobile",
+                    "type": "dynamic-validation",
+                    "confidence": 0.63,
+                    "reason": "Validate the highest-signal static findings in a dynamic analysis pass.",
+                }
+            ],
+            "password": [
+                {
+                    "module": "internal",
+                    "type": "credential-follow-up",
+                    "confidence": 0.74,
+                    "reason": "Use recovered passwords to guide internal credential validation or lateral access checks.",
+                }
+            ],
+        }
+        actions = list(recommendations.get(current_module, []))
+        if generated_outputs:
+            for action in actions:
+                action["evidence_count"] = len(generated_outputs)
+                if "auto_dispatch" in action and not action.get("dispatch_payload"):
+                    action["auto_dispatch"] = False
+        return actions
+
+    def record_module_artifact(self, *, module: str, artifact: dict, workspace: str | None = None) -> str:
+        base_dir = Path(workspace or Path.cwd()) / ".ai_memory"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        file_path = base_dir / f"{module}_latest.json"
+        payload: dict[str, object] = {
+            "module": str(module).strip().lower(),
+            "recorded_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "model": self.model,
+            "backend": self.backend,
+            "token_usage": self.get_token_usage_snapshot(),
+            "artifact": artifact,
+        }
+        hermes_runtime_summary = getattr(self, "_hermes_runtime_summary", None)
+        hermes_bridge = getattr(self, "_hermes_bridge", None)
+        if hermes_runtime_summary:
+            payload["hermes_runtime"] = dict(hermes_runtime_summary)
+        if workspace and self.backend == "hermes" and hermes_bridge is not None:
+            payload["hermes_runtime_summary_path"] = hermes_bridge.export_runtime_summary(workspace)
+        file_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return str(file_path)
 
     # ------------------------------------------------------------------
     # VA module integration
@@ -184,7 +368,7 @@ class PentestAI:
 
         user_content = (
             f"Finding: {finding_name}\n\n"
-            f"Plugin output (excerpt):\n{plugin_output[:2000]}"
+            f"Plugin output (excerpt):\n{redact_secrets(plugin_output[:2000])}"
         )
 
         return self._ask(system_prompt, user_content)
@@ -219,7 +403,9 @@ class PentestAI:
         summary_lines = []
         for category, items in findings.items():
             if items:
-                sample = items[:10]
+                # Extracted strings are exactly where hardcoded secrets live, so
+                # mask them before they leave the machine.
+                sample = [redact_secrets(str(item)) for item in items[:10]]
                 summary_lines.append(f"{category.upper()} ({len(items)} total, sample):\n" +
                                      "\n".join(f"  - {item}" for item in sample))
 
@@ -254,22 +440,32 @@ class PentestAI:
         if not password_list:
             return "[No passwords to analyze]"
 
-        # Send a sample — avoid sending all credentials over the API.
-        sample = password_list[:50]
-        patterns_preview = "\n".join(sample)
+        # SECURITY: plaintext credentials are never transmitted. The model
+        # receives per-password shape descriptors (length + character classes)
+        # plus aggregate statistics, which is sufficient to judge policy
+        # strength without exfiltrating the recovered passwords themselves.
+        policy = password_policy_summary(password_list)
+        shapes_preview = "\n".join(shape_password_sample(password_list, limit=50))
 
         system_prompt = textwrap.dedent("""
             You are a security consultant analyzing password policy compliance.
-            Do NOT reproduce individual passwords. Describe patterns observed
-            (e.g. "company name + year", "season + number") and recommend
-            specific Active Directory password policy improvements. Plain text,
-            under 200 words.
+            You will receive aggregate statistics and per-password shape
+            descriptors — not plaintext. Infer policy weaknesses from length
+            distribution and character-class coverage (e.g. "short, digits-only
+            passwords suggests no complexity requirement"). Recommend specific
+            Active Directory password policy improvements. Plain text, under
+            200 words.
         """)
 
         user_content = (
-            f"Analyze the following {len(password_list)} cracked passwords "
-            "(sample shown) and identify policy weaknesses:\n\n"
-            f"{patterns_preview}"
+            f"Recovered credentials analysed: {policy['count']}\n"
+            f"Length: min={policy['min_length']} max={policy['max_length']} "
+            f"median={policy['median_length']}\n"
+            f"Character-class coverage: {policy['class_coverage']}\n"
+            f"Duplicate values: {policy['duplicate_count']}\n\n"
+            "Per-password shape descriptors (first 50, plaintext withheld):\n"
+            f"{shapes_preview}\n\n"
+            "Identify policy weaknesses and recommend concrete policy changes."
         )
 
         return self._ask(system_prompt, user_content)
@@ -345,7 +541,10 @@ class PentestAI:
         if not ip_list:
             return "[No hosts discovered]"
 
-        ip_sample = ip_list[:100]
+        # SECURITY: host addresses are truncated to their network prefix so the
+        # model can still reason about subnet conventions without receiving a
+        # precise inventory of internal hosts.
+        ip_sample = [redact_ip_addresses(str(item), keep_octets=2) for item in ip_list[:100]]
         ip_block = "\n".join(ip_sample)
 
         system_prompt = textwrap.dedent("""
@@ -362,4 +561,39 @@ class PentestAI:
             f"{ip_block}"
         )
 
+        return self._ask(system_prompt, user_content)
+
+    def analyze_attack_paths(self, result: dict) -> str:
+        """Summarise correlated internal attack-path opportunities."""
+        recommendations = list(result.get("recommendations") or [])
+        if not recommendations:
+            return "[No attack-path recommendations available for AI analysis]"
+
+        summary_lines = [
+            f"Hosts analyzed: {result.get('host_count', 0)}",
+            f"Services analyzed: {result.get('service_count', 0)}",
+            f"Correlated vulnerabilities: {result.get('vulnerability_count', 0)}",
+        ]
+        for recommendation in recommendations[:5]:
+            title = recommendation.get("title", "Recommendation")
+            priority = recommendation.get("priority", "unknown")
+            hosts = ", ".join(recommendation.get("hosts", [])[:5]) or "n/a"
+            rationale = recommendation.get("rationale", "")
+            summary_lines.append(
+                f"- {title} | priority={priority} | hosts={hosts} | rationale={rationale}"
+            )
+
+        system_prompt = textwrap.dedent("""
+            You are a senior internal penetration testing operator. Review the
+            prioritized attack-path recommendations and produce a concise action
+            brief covering: (1) the single highest-impact path, (2) the best
+            secondary path, and (3) the safest next validation steps before
+            exploitation. Plain text, under 250 words, no markdown.
+        """)
+
+        user_content = (
+            "Summarize the following internal attack-path analysis results for "
+            "an operator deciding what to validate first:\n\n"
+            + "\n".join(summary_lines)
+        )
         return self._ask(system_prompt, user_content)

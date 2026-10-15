@@ -5,9 +5,10 @@ import shlex
 from pathlib import Path
 from typing import Iterable
 
-from .models import Finding
 from handlers.messages import DisplayHandler
 from utils.shared.text_formatting import section_header, wrap_text_block
+
+from .models import Finding
 
 
 class MobileReportingMixin:
@@ -346,16 +347,21 @@ class MobileReportingMixin:
             return 0
 
         with path.open("w", encoding="utf-8") as fh:
-            fh.write(f"{self._header('Findings Report')}\n")
+            fh.write(f"{self._header('Hardcoded Secrets / Sensitive Data Findings')}\n\n")
+            fh.write(f"  Severity Breakdown\n  {'=' * 60}\n")
+            fh.write(f"{self._severity_summary_table(deduped_findings)}\n\n")
+            fh.write(f"{self._header('Findings Detail')}\n")
             for index, finding in enumerate(deduped_findings, 1):
-                fh.write(f"\n{self._header(f'Finding {index}')}\n")
-                self._write_field(fh, "SEVERITY", finding.severity)
-                self._write_field(fh, "CATEGORY", finding.category)
-                self._write_field(fh, "TITLE", finding.title)
-                self._write_field(fh, "FILE", finding.file)
+                badge = self._severity_badge(finding.severity)
+                sev_label = str(finding.severity or "info").upper()
+                fh.write(f"\n  {badge} Finding {index} of {len(deduped_findings)} | {sev_label}\n")
+                fh.write(f"  {'=' * (self.REPORT_WRAP_WIDTH - 2)}\n")
+                self._write_field(fh, "  CATEGORY", finding.category)
+                self._write_field(fh, "  TITLE", finding.title)
+                self._write_field(fh, "  FILE", finding.file)
                 self._write_field(
                     fh,
-                    "EVIDENCE",
+                    "  EVIDENCE",
                     finding.evidence,
                     wrap_width=self.REPORT_WRAP_WIDTH - 8,
                     indent="    ",
@@ -375,29 +381,85 @@ class MobileReportingMixin:
             return flattened
         return f"{flattened[: limit - 3]}..."
 
+    # Severity badge: compact 4-char label with priority marker.
+    _SEVERITY_BADGE: dict[str, str] = {
+        "critical": "[!!!]",
+        "high":     "[!! ]",
+        "medium":   "[!  ]",
+        "low":      "[-  ]",
+        "info":     "[i  ]",
+    }
+    _SEVERITY_ORDER: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
+
+    @classmethod
+    def _severity_badge(cls, severity: str) -> str:
+        return cls._SEVERITY_BADGE.get(str(severity or "info").lower(), "[?  ]")
+
+    @classmethod
+    def _severity_summary_table(cls, findings: list[Finding]) -> str:
+        """Render a compact severity breakdown table."""
+        counts: dict[str, int] = {sev: 0 for sev in cls._SEVERITY_ORDER}
+        for f in findings:
+            sev = str(f.severity or "info").lower()
+            if sev not in counts:
+                sev = "info"
+            counts[sev] += 1
+        total = sum(counts.values())
+        col_w = 10
+        header = "  " + "".join(s.upper().center(col_w) for s in cls._SEVERITY_ORDER)
+        counts_row = "  " + "".join(str(counts[s]).center(col_w) for s in cls._SEVERITY_ORDER)
+        bar_row = "  " + "".join(
+            ("=" * min(col_w - 1, counts[s])).center(col_w)
+            for s in cls._SEVERITY_ORDER
+        )
+        return f"{header}\n{bar_row}\n{counts_row}\n  Total: {total} finding(s)"
+
+    @classmethod
+    def _category_summary_table(cls, findings: list[Finding]) -> str:
+        """Render a category breakdown sorted by severity-weighted count."""
+        from collections import defaultdict
+        cat_sev: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        for f in findings:
+            sev = str(f.severity or "info").lower()
+            cat_sev[f.category][sev] += 1
+        if not cat_sev:
+            return ""
+        weight = {"critical": 1000, "high": 100, "medium": 10, "low": 2, "info": 1}
+        sorted_cats = sorted(cat_sev.items(), key=lambda kv: -sum(weight.get(s, 0) * c for s, c in kv[1].items()))
+        col = 8
+        lines = ["  " + f"{'CATEGORY':<30} " + " ".join(s[:3].upper().center(col) for s in cls._SEVERITY_ORDER)]
+        lines.append("  " + "-" * (30 + 1 + len(cls._SEVERITY_ORDER) * (col + 1)))
+        for cat, sev_counts in sorted_cats:
+            row_counts = " ".join(str(sev_counts.get(s, 0)).center(col) for s in cls._SEVERITY_ORDER)
+            lines.append("  " + f"{cat:<30} {row_counts}")
+        return "\n".join(lines)
+
     @classmethod
     def _format_inline_integrity_line(cls, finding: Finding) -> str:
-        token = cls._slugify_token(finding.title)
         severity = str(finding.severity or "info").strip().lower() or "info"
+        badge = cls._severity_badge(severity)
         file_path = str(finding.file or "global").strip() or "global"
-        evidence = cls._compact_evidence(finding.evidence)
+        title = str(finding.title or "").strip()
+        evidence = cls._compact_evidence(finding.evidence, limit=140)
 
-        prefix = f"[{token}]".ljust(cls.INLINE_NAME_COL) + f"[file] [{severity}] "
-        lines = [
-            wrap_text_block(
-                file_path,
-                width=max(20, cls.INLINE_WRAP_WIDTH - len(prefix)),
-                initial_indent=prefix,
-                subsequent_indent=" " * len(prefix),
-            )
-        ]
+        title_col = 52
+        title_truncated = title if len(title) <= title_col else f"{title[:title_col - 3]}..."
+        prefix = f"  {badge} {title_truncated:<{title_col}}  "
+        file_display = wrap_text_block(
+            file_path,
+            width=max(20, cls.INLINE_WRAP_WIDTH - len(prefix)),
+            initial_indent=prefix,
+            subsequent_indent=" " * len(prefix),
+        )
+        lines = [file_display]
         if evidence:
+            evidence_indent = " " * (len(badge) + 4)
             lines.append(
                 wrap_text_block(
-                    f"[{evidence}]",
+                    f"  {evidence}",
                     width=cls.INLINE_WRAP_WIDTH,
-                    initial_indent=" " * len(prefix),
-                    subsequent_indent=" " * len(prefix),
+                    initial_indent=evidence_indent,
+                    subsequent_indent=evidence_indent,
                 )
             )
         return "\n".join(lines)
@@ -415,9 +477,44 @@ class MobileReportingMixin:
         if not deduped_findings:
             return 0
 
+        title_word = "Risk" if any(
+            f.severity in ("critical", "high", "medium") for f in deduped_findings
+        ) else "Control"
+        report_title = f"Mobile Security {title_word} Findings"
+
+        # Group by category, sorted by severity weight descending.
+        from collections import defaultdict
+        sev_weight = {"critical": 5, "high": 4, "medium": 3, "low": 2, "info": 1}
+        by_category: dict[str, list[Finding]] = defaultdict(list)
+        for f in deduped_findings:
+            by_category[f.category].append(f)
+        sorted_categories = sorted(
+            by_category.items(),
+            key=lambda kv: -max(sev_weight.get(f.severity.lower(), 0) for f in kv[1]),
+        )
+
         with path.open("w", encoding="utf-8") as fh:
-            for finding in deduped_findings:
-                fh.write(f"{self._format_inline_integrity_line(finding)}\n")
+            fh.write(f"{self._header(report_title)}\n\n")
+            fh.write(f"  Severity Breakdown\n  {'=' * 60}\n")
+            fh.write(f"{self._severity_summary_table(deduped_findings)}\n\n")
+            fh.write(f"  By Category\n  {'=' * 60}\n")
+            fh.write(f"{self._category_summary_table(deduped_findings)}\n\n")
+            fh.write(f"\n  {'Badge':6}  {'Severity':<10}  Meaning\n  {'=' * 60}\n")
+            for sev, badge in self._SEVERITY_BADGE.items():
+                fh.write(f"  {badge}  {sev.upper():<10}  {self._SEVERITY_BADGE[sev]}\n")
+            fh.write(f"\n{self._header('Findings Detail')}\n")
+
+            for category, cat_findings in sorted_categories:
+                cat_display = category.replace("_", " ").title()
+                cat_header = f"-- {cat_display} ({len(cat_findings)} finding(s)) "
+                fh.write(f"\n  {cat_header:-<{self.REPORT_WRAP_WIDTH - 2}}\n\n")
+                sorted_findings = sorted(
+                    cat_findings,
+                    key=lambda f: -(sev_weight.get(f.severity.lower(), 0)),
+                )
+                for finding in sorted_findings:
+                    fh.write(f"{self._format_inline_integrity_line(finding)}\n")
+                fh.write("\n")
         return len(deduped_findings)
 
     @staticmethod
@@ -446,6 +543,7 @@ class MobileReportingMixin:
     @staticmethod
     def _write_base64_report(path: Path, entries: Iterable[dict]) -> int:
         grouped: dict[tuple[str, str, str], set[str]] = {}
+        grouped_entries_meta: dict[tuple[str, str, str], dict] = {}
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
@@ -457,6 +555,9 @@ class MobileReportingMixin:
                 continue
             key = (encoded_text, decoded_text, decoded_format)
             grouped.setdefault(key, set()).add(source_file)
+            # Keep the richest entry (with JWT metadata) for this key.
+            if key not in grouped_entries_meta or entry.get("jwt_detected"):
+                grouped_entries_meta[key] = entry
 
         if not grouped:
             return 0
@@ -464,6 +565,8 @@ class MobileReportingMixin:
         sorted_entries = sorted(
             grouped.items(),
             key=lambda item: (
+                0 if grouped_entries_meta.get(item[0], {}).get("jwt_long_lived") else 1,
+                0 if grouped_entries_meta.get(item[0], {}).get("jwt_detected") else 1,
                 min(item[1]) if item[1] else "",
                 item[0][2],
                 item[0][0][:40],
@@ -471,30 +574,66 @@ class MobileReportingMixin:
         )
 
         with path.open("w", encoding="utf-8") as fh:
-            fh.write(f"{MobileReportingMixin._header('Base64 Findings')}\n")
-            for index, (encoded_decoded, files) in enumerate(sorted_entries, 1):
-                encoded_text, decoded_text, decoded_format = encoded_decoded
+            fh.write(f"{MobileReportingMixin._header('Base64 Decoded Payloads')}\n\n")
+            fh.write(
+                f"  {len(sorted_entries)} unique payload(s) decoded.\n"
+                f"  JWT tokens are annotated with expiry metadata.\n\n"
+            )
+            for index, (key_tuple, files) in enumerate(sorted_entries, 1):
+                encoded_text, decoded_text, decoded_format = key_tuple
+                key_and_entry = key_tuple
                 ordered_files = sorted(files)
-                fh.write(f"\n{MobileReportingMixin._header(f'Base64 Finding {index}')}\n")
+                # Locate the original entry dict to extract JWT metadata.
+                orig_entry: dict = grouped_entries_meta.get(key_and_entry, {})
+                is_jwt = orig_entry.get("jwt_detected", False)
+                jwt_long = orig_entry.get("jwt_long_lived", False)
+                jwt_warning = orig_entry.get("jwt_warning", "")
+                jwt_claims = orig_entry.get("jwt_claims_preview", {})
+                jwt_remaining = orig_entry.get("jwt_exp_remaining_days")
+                jwt_issuer = orig_entry.get("jwt_issuer", "")
+
+                badge = MobileReportingMixin._SEVERITY_BADGE.get("high" if jwt_long else ("medium" if is_jwt else "info"))
+                entry_label = "JWT Token" if is_jwt else "Payload"
+                risk_label = " [LONG-LIVED TOKEN]" if jwt_long else (" [JWT]" if is_jwt else "")
+                fh.write(f"\n  {badge} {entry_label} {index} of {len(sorted_entries)}{risk_label}\n")
+                fh.write(f"  {'=' * (MobileReportingMixin.REPORT_WRAP_WIDTH - 2)}\n")
                 MobileReportingMixin._write_field(
                     fh,
-                    "FILES",
-                    "\n".join(f"- {name}" for name in ordered_files),
+                    "  FILES",
+                    "\n".join(f"    - {name}" for name in ordered_files),
                     indent="    ",
                     subsequent_indent="    ",
                 )
                 MobileReportingMixin._write_field(
-                    fh, "FILE COUNT", len(ordered_files), indent="    ", subsequent_indent="    "
+                    fh, "  FORMAT", decoded_format, indent="    ", subsequent_indent="    "
                 )
-                MobileReportingMixin._write_field(
-                    fh, "FORMAT", decoded_format, indent="    ", subsequent_indent="    "
-                )
-
-                fh.write("ENCODED:\n")
+                if is_jwt:
+                    MobileReportingMixin._write_field(
+                        fh, "  JWT ISSUER", jwt_issuer or "<unknown>", indent="    ", subsequent_indent="    "
+                    )
+                    if jwt_remaining is not None:
+                        years = jwt_remaining // 365
+                        MobileReportingMixin._write_field(
+                            fh,
+                            "  JWT EXPIRY",
+                            f"In {jwt_remaining} days (~{years} year(s))",
+                            indent="    ",
+                            subsequent_indent="    ",
+                        )
+                    if jwt_claims:
+                        import json as _json
+                        MobileReportingMixin._write_field(
+                            fh, "  JWT CLAIMS",
+                            _json.dumps(jwt_claims, indent=2),
+                            indent="    ", subsequent_indent="      ",
+                        )
+                    if jwt_warning:
+                        fh.write(f"\n  !! SECURITY ALERT: {jwt_warning}\n\n")
+                fh.write("  ENCODED:\n")
                 fh.write(f"{MobileReportingMixin._format_quoted_base64(encoded_text, indent='    ')}\n")
                 MobileReportingMixin._write_field(
                     fh,
-                    "DECODED",
+                    "  DECODED",
                     MobileReportingMixin._indent_multiline_value(decoded_text),
                     wrap_width=100,
                     indent="    ",
@@ -524,8 +663,11 @@ class MobileReportingMixin:
         for ref in references:
             if not isinstance(ref, dict):
                 continue
+            raw_resource_id = ref.get("id")
+            if raw_resource_id is None:
+                continue
             try:
-                resource_id = int(ref.get("id"))
+                resource_id = int(raw_resource_id)
             except (TypeError, ValueError):
                 continue
             if resource_id not in resource_map:
@@ -605,40 +747,72 @@ class MobileReportingMixin:
                 except OSError:
                     continue
 
+    @staticmethod
+    def _risk_gauge(score: int, width: int = 40) -> str:
+        """Render an ASCII risk gauge bar."""
+        filled = max(0, min(width, int(round(score / 100 * width))))
+        empty = width - filled
+        if score >= 80:
+            marker = "!!!"
+        elif score >= 60:
+            marker = "!! "
+        elif score >= 35:
+            marker = "!  "
+        elif score >= 15:
+            marker = "-  "
+        else:
+            marker = "ok "
+        return f"[{marker}] [{'#' * filled}{'.' * empty}] {score}/100"
+
     def _console_summary(self, summary: dict) -> None:
         scoring = summary.get("scoring", {})
-        summary_message = self._format_kv_block(
-            "Mobile static analysis summary",
-            [
-                ("files", summary["files_scanned"]),
-                ("skipped", summary["files_skipped"]),
-                ("urls", summary["url_count"]),
-                ("ips", summary["ip_count"]),
-                ("hardcoded", summary["hardcoded_count"]),
-                ("api_key_checks", summary.get("api_key_assessment_count", 0)),
-                ("api_key_issues", summary.get("api_key_issue_count", 0)),
-                ("base64", summary["base64_count"]),
-                ("obfuscated_string_refs", summary.get("obfuscated_string_refs_count", 0)),
-                ("risk_findings", summary["risk_count"]),
-                ("integrity_controls", summary["control_count"]),
-                ("taxonomy_tagged", summary.get("taxonomy_tagged_count", 0)),
-            ],
-        )
-        self.print_success_message(
-            summary_message
-        )
+        risk_score = scoring.get("risk_score", 0)
+        posture = scoring.get("security_posture_score", 0)
+        risk_band = str(scoring.get("risk_band", "unknown")).upper()
+        sev_breakdown = scoring.get("severity_breakdown", {})
+
+        lines = [
+            "Mobile Static Analysis Summary",
+            "=" * 60,
+            f"  Application   : {summary.get('application', '<unknown>')}",
+            f"  Platform      : {summary.get('platform', '<unknown>').upper()}",
+            f"  Files scanned : {summary.get('files_scanned', 0):,}  (skipped: {summary.get('files_skipped', 0):,})",
+            f"  Bytes scanned : {summary.get('bytes_scanned', 0) / 1024 / 1024:.1f} MB",
+            "",
+            "  Artifact Counts",
+            "  " + "-" * 40,
+            f"  URLs             : {summary.get('url_count', 0):>6}",
+            f"  IPs              : {summary.get('ip_count', 0):>6}",
+            f"  Hardcoded secrets: {summary.get('hardcoded_count', 0):>6}",
+            f"  API key checks   : {summary.get('api_key_assessment_count', 0):>6}  "
+            f"(issues: {summary.get('api_key_issue_count', 0)})",
+            f"  Base64 payloads  : {summary.get('base64_count', 0):>6}",
+            f"  Obfuscated refs  : {summary.get('obfuscated_string_refs_count', 0):>6}",
+            f"  Risk findings    : {summary.get('risk_count', 0):>6}",
+            f"  Security controls: {summary.get('control_count', 0):>6}",
+            f"  Taxonomy tagged  : {summary.get('taxonomy_tagged_count', 0):>6}",
+        ]
+
         if scoring:
-            risk_message = self._format_kv_block(
-                "Risk scoring",
-                [
-                    ("risk_score", scoring.get("risk_score")),
-                    ("security_posture_score", scoring.get("security_posture_score")),
-                    ("band", scoring.get("risk_band")),
-                ],
+            sev_parts = " | ".join(
+                f"{s.upper()}: {sev_breakdown.get(s, 0)}"
+                for s in ("critical", "high", "medium", "low", "info")
             )
-            self.print_info_message(
-                risk_message
-            )
+            lines += [
+                "",
+                "  Risk Scoring",
+                "  " + "-" * 40,
+                f"  Risk Score     : {self._risk_gauge(risk_score)}",
+                f"  Posture Score  : {self._risk_gauge(posture)}",
+                f"  Risk Band      : {risk_band}",
+                f"  Severity Mix   : {sev_parts}",
+            ]
+            controls_credit = scoring.get("controls_credit", 0)
+            if controls_credit:
+                lines.append(f"  Controls Credit: +{controls_credit} pts to posture")
+
+        self.print_success_message("\n".join(lines))
+
         if summary.get("taxonomy_mode") and summary.get("taxonomy_mode") != "none":
             taxonomy_message = self._format_kv_block(
                 "Taxonomy mapping",
@@ -648,16 +822,14 @@ class MobileReportingMixin:
                     ("tagged_findings", summary.get("taxonomy_tagged_count", 0)),
                 ],
             )
-            self.print_info_message(
-                taxonomy_message
-            )
+            self.print_info_message(taxonomy_message)
 
-        if summary["top_risks"]:
+        if summary.get("top_risks"):
             self.print_info_message("Top risk findings:")
             for row in summary["top_risks"]:
                 DisplayHandler._emit_message(f"  - {row}")
 
-        if summary["top_controls"]:
+        if summary.get("top_controls"):
             self.print_info_message("Detected integrity/security controls:")
             for row in summary["top_controls"]:
                 DisplayHandler._emit_message(f"  - {row}")

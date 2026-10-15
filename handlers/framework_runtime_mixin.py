@@ -11,8 +11,10 @@ from pathlib import Path
 from handlers.messages import DisplayHandler
 from handlers.navigation import BackToMainMenu, sanitize_dialog_input
 from handlers.opentui_menu import OpenTUIMenuRequired, opentui_menu_enabled
+from utils.shared.ai_runtime_monitor import AIRuntimeMonitor
 from utils.shared.colors import Bcolors
 from utils.shared.commands import Commands
+from utils.shared.en3l_agent import En3LAgent
 
 
 class FrameworkRuntimeMixin:
@@ -93,6 +95,7 @@ class FrameworkRuntimeMixin:
             "mobile": "output_directory/Mobile",
             "password": "output_directory/Password",
             "va": "output_directory/Vulnerability-Assessment",
+            "agent": "output_directory/Agent",
         }
         return module_map.get(module, "output_directory")
 
@@ -227,6 +230,80 @@ class FrameworkRuntimeMixin:
         except Exception:
             pass
 
+    def _module_monitor_workspace(self, user, test_domain: str) -> Path:
+        output_directory = Path(getattr(user, "output_directory", Path.cwd() / "output_directory"))
+        module_root = output_directory.parent if output_directory.name else output_directory
+        return module_root.resolve()
+
+    def _start_ai_runtime_monitor(self, test_domain: str, user, mode: str):
+        workspace = self._module_monitor_workspace(user, test_domain)
+        monitor = AIRuntimeMonitor(workspace)
+        return monitor, monitor.start_run(
+            module=test_domain,
+            output_directory=getattr(user, "output_directory", workspace),
+            ai_client=getattr(self, "ai", None),
+            mode=mode,
+        )
+
+    def _start_en3l_agent(self, test_domain: str, user, mode: str, user_data: dict | None = None):
+        workspace = self._module_monitor_workspace(user, test_domain)
+        agent = En3LAgent(workspace)
+        return agent, agent.start_run(
+            module=test_domain,
+            output_directory=getattr(user, "output_directory", workspace),
+            user_data=user_data,
+            ai_client=getattr(self, "ai", None),
+            mode=mode,
+        )
+
+    @staticmethod
+    def _finalize_ai_runtime_monitor(monitor, state, *, status: str, ai_client=None, error: str | None = None):
+        if monitor is None or state is None:
+            return None
+        return monitor.finish_run(state, status=status, ai_client=ai_client, error=error)
+
+    @staticmethod
+    def _emit_runtime_monitor_hint(payload: dict | None) -> None:
+        if not payload:
+            return
+        dashboard_path = payload.get("dashboard_path")
+        if dashboard_path:
+            DisplayHandler._emit_message(
+                f"[AI Monitor] OpenWebUI telemetry dashboard written to: {dashboard_path}"
+            )
+
+    @staticmethod
+    def _emit_enel_hint(payload: dict | None) -> None:
+        if not payload:
+            return
+        latest_state = ((payload.get("files") or {}).get("latest_state"))
+        if latest_state:
+            DisplayHandler._emit_message(
+                f"[En3L] Agent state written to: {latest_state}"
+            )
+        actions = payload.get("recommended_actions") or []
+        if actions:
+            summary = ", ".join(
+                f"{item.get('module')}:{item.get('type')}"
+                for item in actions[:3]
+                if isinstance(item, dict)
+            )
+            if summary:
+                DisplayHandler._emit_message(f"[En3L] Recommended next actions: {summary}")
+
+    def _maybe_auto_dispatch_en3l_action(self, payload: dict | None) -> None:
+        action = En3LAgent.resolve_auto_dispatch_action(payload)
+        if action is None:
+            return
+        dispatch_payload = dict(action.get("dispatch_payload") or {})
+        next_module = dispatch_payload.get("module")
+        if not next_module:
+            return
+        DisplayHandler._emit_message(
+            f"[En3L] Auto-dispatching safe follow-up action -> {next_module} ({action.get('type', 'follow-up')})"
+        )
+        self.run_program_interactively(dispatch_payload)
+
     @staticmethod
     def _can_render_interactive_tui() -> bool:
         try:
@@ -266,6 +343,10 @@ class FrameworkRuntimeMixin:
     def _run_interactive_module(self, test_domain: str, user, run_started_at: float) -> None:
         self._clear_module_output_transcript()
         self._set_interactive_output_capture(True)
+        monitor = None
+        monitor_state = None
+        enel = None
+        enel_state = None
         try:
             if not getattr(self, "check_packages")(test_domain):
                 getattr(self, "print_info_message")(
@@ -275,7 +356,52 @@ class FrameworkRuntimeMixin:
 
             getattr(self, "ensure_ai_ready")()
             user.set_domain_variables(test_domain)
+            monitor, monitor_state = self._start_ai_runtime_monitor(test_domain, user, "interactive")
+            enel, enel_state = self._start_en3l_agent(
+                test_domain,
+                user,
+                "interactive",
+                getattr(user, "domain_variables", None),
+            )
             getattr(self, "process_domain")(test_domain)
+        except Exception as error:
+            runtime_payload = self._finalize_ai_runtime_monitor(
+                monitor,
+                monitor_state,
+                status="failed",
+                ai_client=getattr(self, "ai", None),
+                error=str(error),
+            )
+            enel_payload = None
+            if enel is not None and enel_state is not None:
+                enel_payload = enel.finish_run(
+                    enel_state,
+                    status="failed",
+                    runtime_payload=runtime_payload,
+                    ai_client=getattr(self, "ai", None),
+                    error=str(error),
+                )
+            self._emit_runtime_monitor_hint(runtime_payload)
+            self._emit_enel_hint(enel_payload)
+            raise
+        else:
+            runtime_payload = self._finalize_ai_runtime_monitor(
+                monitor,
+                monitor_state,
+                status="completed",
+                ai_client=getattr(self, "ai", None),
+            )
+            enel_payload = None
+            if enel is not None and enel_state is not None:
+                enel_payload = enel.finish_run(
+                    enel_state,
+                    status="completed",
+                    runtime_payload=runtime_payload,
+                    ai_client=getattr(self, "ai", None),
+                )
+            self._emit_runtime_monitor_hint(runtime_payload)
+            self._emit_enel_hint(enel_payload)
+            self._maybe_auto_dispatch_en3l_action(enel_payload)
         finally:
             self._set_interactive_output_capture(False)
 
@@ -367,6 +493,10 @@ class FrameworkRuntimeMixin:
 
             self._clear_module_output_transcript()
             self._set_interactive_output_capture(True)
+            monitor = None
+            monitor_state = None
+            enel = None
+            enel_state = None
             try:
                 if not getattr(self, "check_packages")(test_domain):
                     getattr(self, "print_info_message")(
@@ -375,11 +505,56 @@ class FrameworkRuntimeMixin:
                     return
 
                 getattr(self, "ensure_ai_ready")()
+                monitor, monitor_state = self._start_ai_runtime_monitor(str(test_domain or "module"), user, "cli_args")
+                enel, enel_state = self._start_en3l_agent(
+                    str(test_domain or "module"),
+                    user,
+                    "cli_args",
+                    user_data,
+                )
                 getattr(self, "process_domain")(test_domain, user_data=user_data)
+            except Exception as error:
+                runtime_payload = self._finalize_ai_runtime_monitor(
+                    monitor,
+                    monitor_state,
+                    status="failed",
+                    ai_client=getattr(self, "ai", None),
+                    error=str(error),
+                )
+                enel_payload = None
+                if enel is not None and enel_state is not None:
+                    enel_payload = enel.finish_run(
+                        enel_state,
+                        status="failed",
+                        runtime_payload=runtime_payload,
+                        ai_client=getattr(self, "ai", None),
+                        error=str(error),
+                    )
+                self._emit_runtime_monitor_hint(runtime_payload)
+                self._emit_enel_hint(enel_payload)
+                raise
+            else:
+                runtime_payload = self._finalize_ai_runtime_monitor(
+                    monitor,
+                    monitor_state,
+                    status="completed",
+                    ai_client=getattr(self, "ai", None),
+                )
+                enel_payload = None
+                if enel is not None and enel_state is not None:
+                    enel_payload = enel.finish_run(
+                        enel_state,
+                        status="completed",
+                        runtime_payload=runtime_payload,
+                        ai_client=getattr(self, "ai", None),
+                    )
+                self._emit_runtime_monitor_hint(runtime_payload)
+                self._emit_enel_hint(enel_payload)
+                self._maybe_auto_dispatch_en3l_action(enel_payload)
             finally:
                 self._set_interactive_output_capture(False)
             self._show_module_output_transcript(str(test_domain or "module"))
-            self._print_space_recovery_hint(test_domain, run_started_at)
+            self._print_space_recovery_hint(str(test_domain or "module"), run_started_at)
 
         except KeyboardInterrupt:
             self.print_error_message("Program interrupted by user")

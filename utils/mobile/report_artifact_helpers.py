@@ -19,6 +19,7 @@ def build_artifact_paths(basename: Path) -> dict[str, Path]:
         "integrity_controls": Path(f"{base}_integrity_controls.txt"),
         "summary": Path(f"{base}_summary.json"),
         "taxonomy": Path(f"{base}_masvs_mastg.json"),
+        "dynamic_validation": Path(f"{base}_dynamic_validation.json"),
     }
 
 

@@ -8,6 +8,7 @@ import signal
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
+from typing import cast
 
 from handlers import FileHandler
 from utils.internal.network_constants import (
@@ -57,10 +58,10 @@ class NetworkHandler(FileHandler, Commands):
         self.live_ip_count = 0
         self.scan_complete = False
         self.scan_thread = None
-        self.monitor_thread = None
-        self.interface = None
+        self.monitor_thread: threading.Thread | None = None
+        self.interface: str | None = None
         self.is_interface_active = False
-        self.initial_interface_ip = None
+        self.initial_interface_ip: str | None = None
         self.debug = False
         self.lock = threading.Lock()
         self.shutdown_event = threading.Event()
@@ -118,7 +119,8 @@ class NetworkHandler(FileHandler, Commands):
     def initialize_network_variables(self, variables, test_domain, progress_bar):
         """Initialize scan variables from user/domain input."""
         self.subnet = variables["subnet"]
-        self.interface = variables["interface"]
+        interface_name: str = variables["interface"]
+        self.interface = interface_name
         network_info = get_network_info(self.subnet)
         self.hosts = network_info["hosts"]
         self.mode = variables["action"]
@@ -128,7 +130,7 @@ class NetworkHandler(FileHandler, Commands):
         self.network_base_address = network_info["network_base_address"]
         self.progress_bar = progress_bar()
         self.update_output_directory(test_domain)
-        self.initial_interface_ip = self.get_interface_ip(self.interface)
+        self.initial_interface_ip = self.get_interface_ip(interface_name)
         self.session_store = ScanSessionStore(self.output_directory)
         self.current_scan_session = None
         self.last_scanned_ip = None
@@ -514,7 +516,7 @@ class NetworkHandler(FileHandler, Commands):
         """Stop scan if interface drops or changes IP during execution."""
         while not self.shutdown_event.is_set():
             try:
-                active = is_interface_active(self.interface, self.initial_interface_ip)
+                active = is_interface_active(cast(str, self.interface), self.initial_interface_ip)
             except Exception as error:
                 with self.lock:
                     if self.progress_bar is not None:

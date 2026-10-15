@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -6,14 +7,26 @@ from handlers import user_handler as user_handler_module
 from handlers.helper_handler import HelpHandler
 from handlers.navigation import BackToMainMenu, BackToPreviousMenu
 from handlers.opentui_menu import (
+    AgentConsoleAction,
     MenuModel,
     MenuOption,
+    _agent_progress_layout_direction,
+    _apply_text_edit_key,
+    _compute_agent_console_layout,
     _compute_text_viewer_state,
+    _delete_previous_word,
+    _delete_to_line_end,
+    _delete_to_line_start,
     _event_name,
+    _line_presentation,
+    _recent_wrapped_output_lines,
+    _text_input_layout_direction,
+    _visible_input_buffer_lines,
     build_menu_lines,
     build_menu_options,
     ensure_opentui_menu_enabled,
     format_input_cursor_line,
+    run_opentui_agent_console,
     run_opentui_multi_select,
     run_opentui_progress_display,
     run_opentui_text_input,
@@ -123,6 +136,119 @@ def test_compute_text_viewer_state_clamps_requested_offset_to_scroll_range():
     assert state.current_offset == state.max_scroll
     assert state.line_end == len(state.body_lines)
     assert state.scroll_ratio == 1.0
+
+
+def test_compute_agent_console_layout_compacts_detail_panel_on_narrow_terminal():
+    layout = _compute_agent_console_layout(renderer_width=120, renderer_height=36)
+
+    assert layout.layout_direction == "column"
+    assert layout.compact_details is True
+    assert layout.transcript_height == 8
+    assert layout.detail_limit == 4
+
+
+def test_text_input_layout_direction_prefers_column_for_long_multiline_values():
+    direction = _text_input_layout_direction(renderer_width=180, total_lines=4, value_length=420)
+
+    assert direction == "column"
+
+
+def test_agent_progress_layout_direction_prefers_column_when_height_is_tight():
+    direction = _agent_progress_layout_direction(renderer_width=160, renderer_height=24)
+
+    assert direction == "column"
+
+
+def test_delete_previous_word_removes_whitespace_and_prior_token():
+    value, cursor = _delete_previous_word("scan example.com now", 16)
+
+    assert value == "scan now"
+    assert cursor == 5
+
+
+def test_delete_to_line_start_and_end_preserve_remaining_text():
+    left_value, left_cursor = _delete_to_line_start("abcdef", 3)
+    right_value, right_cursor = _delete_to_line_end("abcdef", 3)
+
+    assert (left_value, left_cursor) == ("def", 0)
+    assert (right_value, right_cursor) == ("abc", 3)
+
+
+@pytest.mark.parametrize(
+    ("start_cursor", "key", "ctrl", "text", "expected_value", "expected_cursor"),
+    [
+        (7, "a", True, "", "example text", 0),
+        (7, "e", True, "", "example text", 12),
+        (7, "b", True, "", "example text", 6),
+        (7, "f", True, "", "example text", 8),
+        (12, "w", True, "", "example ", 8),
+        (7, "u", True, "", " text", 0),
+        (7, "k", True, "", "example", 7),
+        (7, "d", True, "", "exampletext", 7),
+        (7, "space", False, "", "example  text", 8),
+        (7, "x", False, "x", "examplex text", 8),
+    ],
+)
+def test_apply_text_edit_key_supports_terminal_shortcuts(start_cursor, key, ctrl, text, expected_value, expected_cursor):
+    result = _apply_text_edit_key("example text", start_cursor, key=key, ctrl=ctrl, text=text)
+
+    assert result.handled is True
+    assert result.value == expected_value
+    assert result.cursor == expected_cursor
+
+
+def test_apply_text_edit_key_returns_unhandled_for_unknown_control_combination():
+    result = _apply_text_edit_key("example text", 7, key="z", ctrl=True, text="")
+
+    assert result.handled is False
+    assert result.value == "example text"
+    assert result.cursor == 7
+
+
+def test_visible_input_buffer_lines_keeps_cursor_visible_for_long_values():
+    value = "scan the following application and validate all findings against mitre mappings"
+
+    lines, line_start, line_end, total_lines = _visible_input_buffer_lines(
+        value,
+        len(value),
+        width=24,
+        max_lines=3,
+    )
+
+    assert total_lines > 3
+    assert line_end == total_lines
+    assert line_start >= 1
+    assert any("▌" in line for line in lines)
+
+
+def test_recent_wrapped_output_lines_returns_wrapped_tail_slice():
+    lines = _recent_wrapped_output_lines(
+        ["[Result] " + "A" * 60, "output_directory/External/report.md"],
+        width=18,
+        max_lines=3,
+    )
+
+    assert len(lines) == 3
+    assert any("report.md" in line for line in lines)
+
+
+def test_line_presentation_assigns_semantic_colors():
+    assert _line_presentation("[!] Error: boom") == {"fg": "#F87171", "bold": True}
+    assert _line_presentation("Saved Outputs:") == {"fg": "#4ADE80", "bold": True}
+    assert _line_presentation("[HIGH] TLS bypass") == {"fg": "#F87171", "bold": True}
+    assert _line_presentation("[Token] Step 2/20 • In: 2,534 • Out: 72 • Total: 2,606") == {
+        "fg": "#F59E0B",
+        "bold": True,
+    }
+    assert _line_presentation("Token usage: 10 in / 5 out / 15 total") == {"fg": "#4ADE80", "bold": True}
+    assert _line_presentation("MITRE: T1557 - Adversary-in-the-Middle") == {"fg": "#7DD3FC", "bold": False}
+    assert _line_presentation("Risk Band      : CRITICAL") == {"fg": "#F87171", "bold": True}
+    assert _line_presentation("  - /tmp/demo/report.txt") == {"fg": "#67E8F9", "bold": False}
+    assert _line_presentation("output_directory/External/report.html") == {
+        "fg": "#67E8F9",
+        "bold": False,
+    }
+
 
 def test_run_opentui_menu_falls_back_on_runtime_error(monkeypatch):
     import handlers.opentui_menu as opentui_menu
@@ -237,6 +363,23 @@ def test_run_opentui_text_input_returns_text(monkeypatch):
     assert run_opentui_text_input(title="Input", prompt="Enter value") == "Example"
 
 
+def test_run_opentui_agent_console_returns_action(monkeypatch):
+    import handlers.opentui_menu as opentui_menu
+
+    async def fake_render(**kwargs):
+        return AgentConsoleAction(mode="ask", message="Explain the TLS finding")
+
+    monkeypatch.setattr(opentui_menu, "_render_opentui_agent_console", fake_render)
+
+    action = run_opentui_agent_console(
+        title="Agent Console",
+        prompt="Ask a question",
+        body="Assistant: Latest summary",
+    )
+
+    assert action == AgentConsoleAction(mode="ask", message="Explain the TLS finding")
+
+
 def test_run_opentui_progress_display_returns_snapshot(monkeypatch):
     import handlers.opentui_menu as opentui_menu
 
@@ -257,6 +400,19 @@ def test_run_opentui_progress_display_returns_snapshot(monkeypatch):
     )
 
     assert snapshot == {"count": 3}
+
+
+def test_opentui_menu_enabled_returns_false_while_another_render_is_active(monkeypatch):
+    import handlers.opentui_menu as opentui_menu
+
+    monkeypatch.setenv("PENTEST_USE_OPENTUI", "1")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setattr(opentui_menu.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(opentui_menu.sys, "stdout", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setitem(sys.modules, "opentui", SimpleNamespace())
+
+    with opentui_menu._opentui_render_session():
+        assert opentui_menu.opentui_menu_enabled() is False
 
 
 def test_run_opentui_multi_select_raises_navigation_exception_on_cancel(monkeypatch):
@@ -358,8 +514,9 @@ def test_user_handler_builds_richer_main_menu_options():
     options = handler._build_main_menu_options()
 
     assert options[0].badge == "1"
-    assert "📱🧪" in options[0].label
-    assert "taxonomy-assisted findings" in options[0].description
+    assert options[0].value == "agent"
+    assert "autonomous" in options[0].description.lower()
+    assert any(option.value == "mobile" and "taxonomy-assisted findings" in option.description for option in options)
     assert options[-1].badge == "?"
     assert options[-1].value == "help"
 

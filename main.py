@@ -1,11 +1,11 @@
 import sys
 from pathlib import Path
 
-from handlers.package_handler import PackageHandler
 from handlers.framework_assessment_mixin import FrameworkAssessmentMixin
 from handlers.framework_core_mixin import FrameworkCoreMixin
 from handlers.framework_runtime_mixin import FrameworkRuntimeMixin
 from handlers.messages import DisplayHandler
+from handlers.package_handler import PackageHandler
 from handlers.screen import ScreenHandler
 from utils.shared.commands import Commands
 
@@ -22,7 +22,7 @@ class PentestFramework(
         super().__init__()
         # Refactor note: state remains in the root class so mixins stay stateless.
         self.ai = None
-        self.use_ai = False
+        self.use_ai = True
         self.classes = self.initialize_classes()
         self.exit_menu = False
         self.debug = False

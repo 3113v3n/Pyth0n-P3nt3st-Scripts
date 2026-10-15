@@ -54,7 +54,7 @@ def _safe_relpath(path: Path, root: Path) -> str:
 def _entropy(value: str) -> float:
     if not value:
         return 0.0
-    counts = {}
+    counts: dict[str, int] = {}
     for ch in value:
         counts[ch] = counts.get(ch, 0) + 1
     total = len(value)
@@ -178,8 +178,8 @@ def _scan_obfuscated_resource_references(self, text: str, rel_file: str) -> tupl
     return scan_obfuscated_resource_references(self, text, rel_file, resource_map, symbol_map)
 
 
-def _scan_text_for_indicators(self, text: str, rel_file: str) -> tuple[list[Finding], list[Finding]]:
-    return scan_text_for_indicators(self, text, rel_file)
+def _scan_text_for_indicators(self, text: str, rel_file: str, *, skip_tls: bool = False) -> tuple[list[Finding], list[Finding]]:
+    return scan_text_for_indicators(self, text, rel_file, skip_tls=skip_tls)
 
 
 def _scan_single_file(self, file_path: Path, root: Path) -> dict:
@@ -197,7 +197,7 @@ def _scan_single_file(self, file_path: Path, root: Path) -> dict:
         scan_obfuscated_resource_references=lambda text, rel_file: self._scan_obfuscated_resource_references(text, rel_file),
         decode_base64_if_interesting=lambda token, context_window="": self._decode_base64_if_interesting(token, context_window=context_window),
         build_base64_entry=self._build_base64_entry,
-        scan_text_for_indicators=lambda text, rel_file: self._scan_text_for_indicators(text, rel_file),
+        scan_text_for_indicators=lambda text, rel_file, skip_tls=False: self._scan_text_for_indicators(text, rel_file, skip_tls=skip_tls),
     )
 
 
@@ -222,5 +222,5 @@ def _dedupe_findings(findings: Iterable[Finding]) -> list[Finding]:
     return dedupe_findings(findings)
 
 
-def _build_severity_score(cls, findings: list[Finding]) -> dict:
-    return build_severity_score(cls, findings)
+def _build_severity_score(cls, findings: list[Finding], control_findings: list[Finding] | None = None) -> dict:
+    return build_severity_score(cls, findings, control_findings)

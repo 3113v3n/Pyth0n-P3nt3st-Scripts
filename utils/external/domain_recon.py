@@ -16,8 +16,8 @@ from pathlib import Path
 from handlers.messages import DisplayHandler
 from utils.shared.commands import Commands
 from utils.shared.validators import Validator
-from .tooling import available_name, which_tool
 
+from .tooling import available_name, which_tool
 
 _VALIDATOR = Validator()
 _SUPPORTED_TOOLS = ("subfinder", "assetfinder", "findomain", "amass", "dnsx")

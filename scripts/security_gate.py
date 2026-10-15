@@ -9,7 +9,6 @@ import re
 import subprocess
 from pathlib import Path
 
-
 ALLOW_MARKERS = {
     "shell_true": "security-gate: allow-shell-true",
     "dynamic_exec": "security-gate: allow-dynamic-exec",

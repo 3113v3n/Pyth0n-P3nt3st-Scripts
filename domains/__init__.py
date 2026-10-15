@@ -2,7 +2,6 @@
 
 from importlib import import_module
 
-
 _EXPORTS = {
     "ExternalAssessment": (".external_module", "ExternalAssessment"),
     "InternalAssessment": (".internal_module", "InternalAssessment"),
