@@ -219,6 +219,110 @@ class FrameworkAssessmentMixin:
             elif _action == "attack-paths":
                 _output_file = _vars.get("output", "internal_attack_paths.md")
 
+        if _action == "proof":
+            from handlers.screen import ScreenHandler
+
+            output_dir = Path(getattr(user, "output_directory", ".")) / "Internal"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            evidence = internal.evidence_from_output(output_dir)
+            return {
+                "action": _action,
+                "pocs": ScreenHandler.run_blocking_with_progress(
+                    title="Proof of Concept",
+                    prompt="Assembling a replayable PoC for every finding this run can support.",
+                    subtitle="A finding without a proof stays a hypothesis; unproven ones are listed.",
+                    status_message="Assembling proofs...",
+                    worker=lambda: internal.assemble_pocs(
+                        output_dir=str(output_dir),
+                        unauth=evidence.get("unauth"),
+                        techniques=evidence.get("techniques"),
+                        findings=list(evidence.get("findings") or []),
+                        targets=list(evidence.get("service_targets") or evidence.get("live_hosts") or []),
+                    ),
+                ),
+            }
+
+        if _action == "guided":
+            from handlers.screen import ScreenHandler
+
+            output_dir = Path(getattr(user, "output_directory", ".")) / "Internal"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            subnet = str(_vars.get("subnet") or "")
+            live_hosts = [str(item) for item in (_vars.get("targets") or []) if str(item).strip()]
+            if not live_hosts:
+                live_hosts = _internal_live_hosts(output_dir)
+
+            # Start from the same evidence `-a scan` produces rather than from the
+            # module's discovery alone: the sweep's own path is what finds the
+            # hosts that answer only a non-ICMP probe, and a chain that begins
+            # with a weaker live set assesses a smaller estate for no reason.
+            if not live_hosts and subnet:
+                self.handle_internal_assessment(
+                    user, network, internal, user_data={**_vars, "action": "scan"}
+                )
+                live_hosts = _internal_live_hosts(output_dir)
+
+            # Derive, run, re-plan. In the manual flow the operator confirms each
+            # step after seeing why it was proposed; the CLI confirms nothing.
+            evidence = internal.evidence_from_output(
+                output_dir,
+                live_hosts=live_hosts,
+                candidates=[subnet] if subnet else [],
+            )
+            interactive = False
+            try:
+                from handlers.opentui_menu import opentui_menu_enabled
+
+                interactive = bool(opentui_menu_enabled())
+            except Exception:
+                interactive = False
+
+            def _confirm(step):
+                if not interactive:
+                    # Non-interactive (CLI) runs confirm nothing: the operator
+                    # asked for the chain, so the chain runs to its end.
+                    return True
+                chooser = getattr(self, "prompt_for_choice", None)
+                if not callable(chooser):
+                    return True
+                return bool(
+                    chooser(
+                        title=f"Step {step.stage}",
+                        prompt=f"{step.title}\n\nWhy: {step.reason}\n\nRun this step?",
+                        choices=[
+                            {"value": "yes", "label": "Run it", "description": "Execute this derived step."},
+                            {"value": "no", "label": "Stop here", "description": "Leave the chain at this point."},
+                        ],
+                        default="yes",
+                    )
+                    == "yes"
+                )
+
+            return {
+                "action": _action,
+                "guided": ScreenHandler.run_blocking_with_progress(
+                    title="Guided Internal Assessment",
+                    prompt="Following the derived chain: discovery, services, enumeration, then proof.",
+                    subtitle="Each step is derived from the evidence the previous one produced.",
+                    status_message="Following the derived plan...",
+                    worker=lambda: internal.guided_assessment(
+                        evidence=evidence,
+                        output_dir=str(output_dir),
+                        scope=subnet,
+                        interface=str(_vars.get("interface") or ""),
+                        max_steps=int(_vars.get("max_steps") or 6),
+                        confirm=_confirm,
+                        full_range=bool(_vars.get("full_range")),
+                        expected_ports=list(_vars.get("expected_ports") or []),
+                        zone=str(_vars.get("zone") or ""),
+                        nameservers=list(_vars.get("nameservers") or []),
+                        realm=str(_vars.get("realm") or ""),
+                        dc_host=str(_vars.get("dc_host") or ""),
+                        allow_secret_dumping=bool(_vars.get("allow_secret_dumping")),
+                    ),
+                ),
+            }
+
         # ── ports / enum / techniques ─────────────────────────────────────────
         # All three are read-only and operate on the live-host set, so they share
         # one discovery helper: reuse a previous sweep's CSV when one is on disk

@@ -184,21 +184,42 @@ class DecisionEngine:
         return str(arguments.get("domain") or arguments.get("path") or "the supplied target")
 
     def _recommend_internal_followups(self) -> list[dict[str, Any]]:
-        attack_paths = self.store.summary_by_kind(module="internal").get("attack_path", 0)
-        assets = self.store.summary_by_kind(module="internal").get("asset", 0)
-        if assets > 0 and attack_paths == 0:
-            return [
+        """Derive internal follow-ups from the shared chain planner.
+
+        This used to hard-code a single rule (assets present, attack paths absent
+        → run attack-paths). That is one step of a chain whose order matters, and
+        the manual flow needed the whole thing — so both surfaces now read the
+        same plan instead of each keeping its own idea of what comes next.
+        """
+        from utils.shared.assessment_plan import plan_internal_chain
+
+        kinds = self.store.summary_by_kind(module="internal")
+        recommendations: list[dict[str, Any]] = []
+        for step in plan_internal_chain(
+            {
+                "hosts_up": kinds.get("asset", 0),
+                "services": kinds.get("service", 0),
+                "endpoints": kinds.get("endpoint", 0),
+                "secrets": kinds.get("secret", 0),
+                "findings": kinds.get("vulnerability", 0),
+                "proven": kinds.get("proof", 0),
+                "credentials": kinds.get("credential", 0),
+            }
+        ):
+            if step.module != "internal":
+                continue
+            recommendations.append(
                 {
-                    "priority": "high",
-                    "module": "internal",
-                    "tool_name": "run_internal_assessment",
-                    "arguments": {"action": "attack-paths", "nmap_files": []},
-                    "action": "Run internal attack-path analysis once host/service evidence is available.",
-                    "reason": "Internal host evidence exists but no ranked attack-path recommendations have been stored yet.",
-                    "evidence": [f"asset-count:{assets}"],
+                    "priority": step.priority,
+                    "module": step.module,
+                    "tool_name": step.tool_name,
+                    "arguments": {"action": step.action, **dict(step.arguments)},
+                    "action": step.title,
+                    "reason": step.reason,
+                    "evidence": list(step.evidence),
                 }
-            ]
-        return []
+            )
+        return recommendations
 
     def _recommend_va_followups(self) -> list[dict[str, Any]]:
         if self.store.summary_by_kind(module="va").get("report_artifact", 0) > 0:

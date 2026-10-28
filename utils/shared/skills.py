@@ -56,6 +56,9 @@ EV_HTTP_VALIDATION = "http_validation"
 EV_REPORT_ARTIFACT = "report_artifact"
 EV_MOBILE_SUMMARY = "mobile_summary"
 EV_TAKEOVER = "takeover"
+#: A reproducible proof of concept: the request/response, login or artifact that
+#: shows a finding is real rather than inferred.
+EV_PROOF = "proof"
 
 #: Service ports that identify an authenticated-remote-access surface.
 AUTHENTICATED_SERVICE_PORTS = {
@@ -304,6 +307,45 @@ SKILLS: tuple[ModuleSkill, ...] = (
         produces=(EV_ATTACK_PATH,),
         consumes=(EV_ASSET, EV_SERVICE, EV_VULNERABILITY),
         chains_to=("internal.credential_validation",),
+    ),
+    ModuleSkill(
+        name="internal.guided_assessment",
+        module="internal",
+        tool_name="run_internal_assessment",
+        mode="guided",
+        summary=(
+            "Run the derived internal chain end to end: discover hosts, inventory their "
+            "services, enumerate those services credential-free, run the vulnerability "
+            "pass against the services that answered, then assemble proof of concept."
+        ),
+        capabilities=(
+            "derives each next stage from the evidence the previous stage produced",
+            "states the reason for every step before running it (operator confirms in the TUI)",
+            "targets the vulnerability pass at discovered services, not the whole subnet",
+            "finishes with a replayable proof of concept and lists what stayed unproven",
+        ),
+        produces=(EV_ASSET, EV_SERVICE, EV_ENDPOINT, EV_VULNERABILITY, EV_PROOF),
+        consumes=(),
+        chains_to=("internal.attack_path_analysis", "internal.credential_validation"),
+        requires_network=True,
+    ),
+    ModuleSkill(
+        name="internal.proof_assembly",
+        module="internal",
+        tool_name="run_internal_assessment",
+        mode="proof",
+        summary=(
+            "Assemble a replayable proof of concept for every finding the run can support, "
+            "using the exchanges and logins its own stages already recorded."
+        ),
+        capabilities=(
+            "selects the strongest available proof per finding (live exchange > login > artifact)",
+            "emits a JSON payload and a readable PoC sheet a retest can replay",
+            "reports findings it cannot prove as unproven instead of dropping them",
+        ),
+        produces=(EV_PROOF,),
+        consumes=(EV_ENDPOINT, EV_SECRET, EV_VULNERABILITY, EV_CREDENTIAL_LOGIN),
+        chains_to=(),
     ),
     ModuleSkill(
         name="internal.service_inventory",

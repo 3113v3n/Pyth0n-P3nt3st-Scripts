@@ -490,6 +490,17 @@ class UserFlowMixin(FileHandler):
                         prompt="Choose the internal network workflow.",
                         choices=[
                             {
+                                "value": "guided",
+                                "label": "Guided Assessment",
+                                "description": (
+                                    "Follow the derived chain: discover hosts, inventory their "
+                                    "services, enumerate them, run the vulnerability pass on "
+                                    "the services that answered, then assemble proof of concept. "
+                                    "Each step states why it was chosen."
+                                ),
+                                "aliases": ("g",),
+                            },
+                            {
                                 "value": "scan",
                                 "label": "New Scan",
                                 "description": "Start a fresh host discovery run for a subnet.",
@@ -616,6 +627,40 @@ class UserFlowMixin(FileHandler):
                         "nmap_files": list(state.get("nmap_files", [])),
                         "va_files": list(state.get("va_files", [])),
                         "output": state["output"],
+                    }
+                    self.domain_variables = result
+                    return result
+
+                if state["action"] == "guided":
+                    # Same inputs as a scan, because the chain starts at discovery
+                    # when nothing is on disk yet; it re-plans from there.
+                    if step == 1:
+                        state["interface"] = self.prompt_for_choice(
+                            title="Guided Assessment",
+                            prompt="Select the active network interface for this assessment.",
+                            choices=[
+                                {
+                                    "value": interface,
+                                    "label": interface,
+                                    "description": "Active interface discovered on this host.",
+                                }
+                                for interface in valid_interfaces
+                            ],
+                        )
+                        step += 1
+                        continue
+                    if step == 2:
+                        state["subnet"] = self.get_user_subnet()
+                        step += 1
+                        continue
+
+                    state["output"] = self.get_output_filename()
+                    result = {
+                        "subnet": state["subnet"],
+                        "action": "guided",
+                        "output": state["output"],
+                        "interface": state["interface"],
+                        "max_steps": 6,
                     }
                     self.domain_variables = result
                     return result

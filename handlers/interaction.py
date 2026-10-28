@@ -459,7 +459,7 @@ class InteractionHandler:
         parser.add_argument(
             "-a",
             "--action",
-            choices=["scan", "resume", "ports", "enum", "techniques", "credentials", "attack-paths"],
+            choices=["scan", "resume", "ports", "enum", "techniques", "credentials", "proof", "guided", "attack-paths"],
             required=True,
             help=(
                 "Mode of the internal PT:\n"
@@ -470,7 +470,21 @@ class InteractionHandler:
                 "                DNS zone transfer, Kerberos user enumeration)\n"
                 "  techniques    AD technique collection via NetExec (kerberoasting,\n"
                 "                AS-REP roasting, delegation, shares, relay candidates)\n"
+                "  credentials   replay recovered credentials across protocols\n"
+                "  proof         assemble a proof of concept from this run's findings\n"
+                "  guided        run the derived chain: discovery, services, enumeration,\n"
+                "                vulnerability pass on those services, then proof\n"
                 "  attack-paths  rank lateral-movement paths from Nmap/VA output"
+            ),
+        )
+        parser.add_argument(
+            "--max-steps",
+            type=int,
+            default=6,
+            help=(
+                "Ceiling on how many steps the guided chain may run before it stops "
+                "(default: 6). The chain re-plans after each step and stops earlier "
+                "when nothing is left to derive."
             ),
         )
         # Keep parser import-light by querying interfaces directly from netifaces.
@@ -1066,6 +1080,39 @@ class InteractionHandler:
                 "targets": list(getattr(args, "targets", None) or []),
                 "domain": str(getattr(args, "domain", "") or "").strip(),
                 "protocol": protocol,
+            }
+
+        if action == "proof":
+            self._emit_status("Assembling proof of concept from this run's findings")
+            return {
+                "module": module,
+                "action": action,
+                "subnet": args.ip,
+                "output": args.output,
+                "interface": interface,
+            }
+
+        if action == "guided":
+            # The chain derives its own targets, so --ip/-I are optional: with a
+            # subnet it starts at discovery, without one it starts from whatever
+            # evidence the previous stages already left in the output directory.
+            self._emit_status(
+                f"Running the guided internal assessment chain for {args.ip or 'the existing evidence'}"
+            )
+            return {
+                "module": module,
+                "action": action,
+                "subnet": args.ip,
+                "output": args.output,
+                "interface": interface,
+                "max_steps": int(getattr(args, "max_steps", 0) or 6),
+                "full_range": bool(getattr(args, "full_range", False)),
+                "expected_ports": list(getattr(args, "expected_ports", None) or []),
+                "zone": str(getattr(args, "zone", "") or "").strip(),
+                "nameservers": list(getattr(args, "nameservers", None) or []),
+                "realm": str(getattr(args, "realm", "") or "").strip(),
+                "dc_host": str(getattr(args, "dc", "") or "").strip(),
+                "allow_secret_dumping": bool(getattr(args, "allow_secret_dumping", False)),
             }
 
         if action == "resume":

@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from typing import Sequence, cast
+from typing import Any, Sequence, cast
 
 from handlers import DisplayHandler, HelpHandler, NetworkHandler
 from utils.internal.attack_paths import AttackPathAnalyzer
@@ -15,9 +15,185 @@ from utils.internal.coverage_manifest import (
 )
 from utils.internal.host_discovery import DISCOVERY_TIMEOUT_SECONDS, HostDiscovery
 from utils.internal.netexec_techniques import TECHNIQUES, NetexecTechniques
+from utils.internal.poc_assembly import assemble_internal_pocs, write_internal_pocs
 from utils.internal.port_discovery import PortDiscovery
 from utils.internal.unauth_enum import UnauthenticatedEnum
+from utils.shared.assessment_plan import (
+    STAGE_CREDENTIALS,
+    STAGE_ENUM,
+    STAGE_PORTS,
+    STAGE_PROOF,
+    STAGE_SCAN,
+    STAGE_TARGETED,
+    STAGE_VA,
+    PlanStep,
+    next_internal_step,
+    plan_internal_chain,
+)
 from utils.shared.commands import Commands
+
+#: Ports whose service is worth handing to the vulnerability pass as a URL rather
+#: than a bare host:port, so the pipeline's HTTP phases can reach it.
+_HTTP_PORTS = {80: "http", 443: "https", 8080: "http", 8443: "https", 8000: "http", 8888: "http"}
+
+
+def _service_targets(ports: dict | None) -> list[str]:
+    """Turn a service inventory into assessment targets, de-duplicated.
+
+    HTTP-shaped services become URLs so the vulnerability pass can drive its HTTP
+    phases; everything else stays ``host:port`` for the generic probes.
+    """
+    targets: list[str] = []
+    seen: set[str] = set()
+    for entry in (ports or {}).get("services") or []:
+        host = str(entry.get("host") or "").strip()
+        try:
+            port = int(entry.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if not host or port <= 0:
+            continue
+        scheme = _HTTP_PORTS.get(port)
+        candidate = f"{scheme}://{host}:{port}" if scheme else f"{host}:{port}"
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        targets.append(candidate)
+    return targets
+
+
+def _advance_evidence(
+    state: dict, step: PlanStep, result: dict | None, directory: Path
+) -> dict:
+    """Fold a stage's result back into the evidence the planner reads.
+
+    The chain re-plans after every stage, so this is the function that decides
+    what the run now knows. A stage that reported nothing leaves the counters
+    untouched — "not found" is not the same as "not looked for", and treating the
+    two alike is how a chain skips a stage it still needed.
+    """
+    payload = result or {}
+    produced: dict = {"artifact": "", "detail": str(payload.get("detail") or "")}
+    stage = step.stage
+
+    if stage == STAGE_SCAN:
+        live = [str(host) for host in payload.get("live_hosts") or []]
+        if live:
+            state["live_hosts"] = live
+            state["hosts_up"] = len(live)
+            state["candidates"] = list(payload.get("candidates") or state.get("candidates") or [])
+        produced["artifact"] = str(payload.get("artifact") or "")
+
+    elif stage == STAGE_PORTS:
+        services = list(payload.get("services") or [])
+        if services:
+            state["services"] = len(services)
+            state["service_targets"] = _service_targets(payload)
+        produced["artifact"] = str((payload.get("artifacts") or [""])[0] if payload.get("artifacts") else "")
+
+    elif stage == STAGE_ENUM:
+        state["unauth"] = payload if payload else None
+        findings = list(payload.get("findings") or [])
+        state["endpoints"] = len(payload.get("name_resolution_exposure") or []) + len(findings)
+        state["secrets"] = len(payload.get("snmp_communities") or []) + len(findings)
+        # A disclosed endpoint is a target in its own right: the targeted stage
+        # assesses these rather than the bare service list.
+        endpoint_targets = [
+            str(item.get("url") or item.get("endpoint") or item.get("uri"))
+            for item in findings
+            if item.get("url") or item.get("endpoint") or item.get("uri")
+        ]
+        if endpoint_targets:
+            state["endpoint_targets"] = endpoint_targets
+        if findings:
+            state["findings"] = [*list(state.get("findings") or []), *findings]
+            state["findings_total"] = len(state["findings"])
+        produced["artifact"] = str(payload.get("artifact") or "")
+
+    elif stage == STAGE_VA:
+        findings = list(payload.get("findings") or [])
+        if findings:
+            state["findings"] = [*list(state.get("findings") or []), *findings]
+            state["findings_total"] = len(state["findings"])
+        produced["artifact"] = str(payload.get("artifact") or "")
+
+    elif stage == STAGE_PROOF:
+        summary = payload.get("summary") or {}
+        state["proven"] = int(summary.get("proven") or 0)
+        state["findings_total"] = int(summary.get("findings") or state.get("findings_total") or 0)
+        produced["artifact"] = str(payload.get("artifact") or "")
+
+    elif stage == STAGE_CREDENTIALS:
+        state["credentials_tested"] = int(state.get("credentials_tested") or 0) + 1
+
+    # Record the stage as run, whichever branch it was: without this the planner
+    # re-derives the step that just finished and the chain never terminates.
+    completed = list(state.get("completed") or [])
+    if stage not in completed:
+        completed.append(stage)
+    state["completed"] = completed
+
+    produced["artifact"] = produced["artifact"] or str(directory)
+    return produced
+
+
+def _read_json(path: Path) -> dict | None:
+    """Read a JSON object, or ``None`` when it is absent or unusable."""
+    try:
+        if not path.exists():
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def render_guided_trace(payload: dict) -> str:
+    """Render what the chain ran, why, and what it left undone."""
+    steps = list((payload or {}).get("steps") or [])
+    remaining = list((payload or {}).get("remaining") or [])
+    status = str((payload or {}).get("status") or "completed")
+
+    lines = [f"Guided assessment: {status} — {len(steps)} step(s) executed"]
+    for entry in steps:
+        lines.append(
+            f"  {entry.get('index')}. [{entry.get('priority')}] {entry.get('title')} "
+            f"→ {entry.get('status')}"
+        )
+        if entry.get("detail"):
+            lines.append(f"       {entry['detail']}")
+    if remaining:
+        lines.append("Left undone (and why it was still outstanding):")
+        for entry in remaining:
+            lines.append(f"  - [{entry.get('priority')}] {entry.get('title')}")
+    else:
+        lines.append("Nothing was left underived.")
+    for limitation in (payload or {}).get("limitations") or []:
+        lines.append(f"  [!] {limitation}")
+    return "\n".join(lines)
+
+
+def _planner_evidence(state: dict) -> dict:
+    """Project the run state onto the counters the planner reads.
+
+    The state carries the finding *records* (the proof step needs them) while the
+    planner wants a count, so they are deliberately different keys rather than
+    one value doing both jobs badly. ``completed`` is carried through so a stage
+    that has already run is not derived again.
+    """
+    findings = state.get("findings")
+    return {
+        "hosts_up": state.get("hosts_up", 0),
+        "services": state.get("services", 0),
+        "endpoints": state.get("endpoints", 0),
+        "secrets": state.get("secrets", 0),
+        "findings": len(findings) if isinstance(findings, list) else int(state.get("findings_total") or 0),
+        "proven": state.get("proven", 0),
+        "credentials": state.get("credentials", 0),
+        "credentials_tested": state.get("credentials_tested", 0),
+        "completed": tuple(state.get("completed") or ()),
+    }
+
 
 # NetExec
 
@@ -425,6 +601,339 @@ class InternalAssessment(DisplayHandler):
             f"{len(payload['techniques'])} technique run(s), {len(payload['findings'])} finding(s)"
         )
         return payload
+
+    # ── Derived chain: plan → run → re-plan ───────────────────────────────
+
+    def evidence_from_output(
+        self,
+        directory: str | Path | None = None,
+        *,
+        live_hosts: Sequence[str] = (),
+        candidates: Sequence[str] = (),
+    ) -> dict:
+        """Seed the planner from the artifacts a previous run already wrote.
+
+        A chain resumed tomorrow has to start from what is on disk, not from an
+        empty state — otherwise it repeats a sweep the operator already paid for.
+        Each source is read independently and a missing or unreadable file simply
+        contributes nothing, because "no artifact" means "not done yet".
+        """
+        base = Path(
+            directory
+            or getattr(self.network_manager, "output_directory", "")
+            or Path.cwd() / ".tmp"
+        )
+        state: dict = {"findings": []}
+
+        hosts = [str(host) for host in live_hosts if str(host).strip()]
+        discovery = _read_json(base / "Internal" / "internal_host_discovery.json")
+        if not hosts:
+            hosts = [str(host) for host in (discovery or {}).get("live_hosts") or []]
+        if hosts:
+            state["live_hosts"] = hosts
+            state["hosts_up"] = len(hosts)
+        if candidates:
+            state["candidates"] = [str(item) for item in candidates if str(item).strip()]
+
+        ports = _read_json(base / "Internal" / "internal_ports.json")
+        services = list((ports or {}).get("services") or [])
+        if services:
+            state["services"] = len(services)
+            state["service_targets"] = _service_targets(ports)
+        elif hosts:
+            # A service inventory may exist only as nmap's own artifacts.
+            for pattern in ("nmap_services_*.xml",):
+                matches = sorted((base / "Internal").glob(pattern))
+                if matches:
+                    state["services"] = 1
+                    state["service_targets"] = [f"{host}" for host in hosts]
+                    break
+
+        unauth = _read_json(base / "Internal" / "internal_unauth_enum.json")
+        if unauth:
+            state["unauth"] = unauth
+            findings = list(unauth.get("findings") or [])
+            state["findings"] = [*state["findings"], *findings]
+            state["endpoints"] = len(unauth.get("name_resolution_exposure") or []) + len(findings)
+            state["secrets"] = len(unauth.get("snmp_communities") or []) + len(findings)
+
+        techniques = _read_json(base / "Internal" / "internal_techniques.json")
+        if techniques:
+            state["techniques"] = techniques
+            state["findings"] = [*state["findings"], *list(techniques.get("findings") or [])]
+
+        pocs = _read_json(base / "internal_pocs.json")
+        if pocs:
+            summary = pocs.get("summary") or {}
+            state["proven"] = int(summary.get("proven") or 0)
+
+        return state
+
+    def assemble_pocs(
+        self,
+        *,
+        output_dir: str | None = None,
+        unauth: dict | None = None,
+        techniques: dict | None = None,
+        findings: Sequence[dict] = (),
+        targets: Sequence[str] = (),
+    ) -> dict:
+        """The chain's final stage: turn this run's findings into proof of concept.
+
+        Reads no new evidence — the exchanges the enumeration recorded and the
+        logins credential replay confirmed are already on disk. What it adds is
+        the proof, without which every finding stays a hypothesis.
+        """
+        directory = Path(
+            output_dir
+            or getattr(self.network_manager, "output_directory", "")
+            or Path.cwd() / ".tmp"
+        )
+        payload = assemble_internal_pocs(
+            unauth=unauth,
+            techniques=techniques,
+            findings=list(findings or []),
+            targets=list(targets or []),
+        )
+        paths = write_internal_pocs(directory, payload)
+        payload["artifacts"] = paths
+        payload["artifact"] = paths["json"]
+        summary = payload.get("summary") or {}
+        self.print_success_message(
+            message=(
+                f"Proof of concept: {summary.get('proven', 0)} of "
+                f"{summary.get('findings', 0)} finding(s) carry a reproducible proof "
+                f"({summary.get('live_proofs', 0)} live); "
+                f"{summary.get('unproven', 0)} reported unproven"
+            )
+        )
+        return payload
+
+    def guided_assessment(
+        self,
+        *,
+        evidence: dict | None = None,
+        output_dir: str | None = None,
+        scope: str = "",
+        interface: str = "",
+        max_steps: int = 6,
+        confirm: Any = None,
+        runner: Any = None,
+        va_runner: Any = None,
+        zone: str = "",
+        nameservers: Sequence[str] = (),
+        realm: str = "",
+        dc_host: str = "",
+        full_range: bool = False,
+        expected_ports: Sequence[int] = (),
+        allow_secret_dumping: bool = False,
+    ) -> dict:
+        """Run the derived chain, re-planning after every stage.
+
+        This is the wire between En3L's reasoning and the manual flow: instead of
+        leaving the operator to know that a live host needs a service inventory
+        before it can be enumerated, and that an unproven finding needs its proof,
+        the chain derives each next step from the evidence the previous one
+        produced and states why before it runs it.
+
+        ``confirm`` is what keeps this manual rather than autonomous: called with
+        each ``PlanStep``, it returns False to stop. ``runner`` dispatches a stage
+        (defaults to this module's own methods) and ``va_runner`` is the
+        vulnerability pass over discovered services; both are injectable so the
+        chain can be tested without touching a network.
+        """
+        directory = Path(
+            output_dir
+            or getattr(self.network_manager, "output_directory", "")
+            or Path.cwd() / ".tmp"
+        )
+        directory.mkdir(parents=True, exist_ok=True)
+
+        state = dict(evidence or {})
+        dispatch = runner or self._run_guided_stage
+        trace: list[dict] = []
+        payload: dict = {
+            "status": "completed",
+            "scope": scope,
+            "steps": trace,
+            "evidence": state,
+            "limitations": [],
+            "artifacts": {},
+        }
+
+        for index in range(max(1, int(max_steps or 6))):
+            step = next_internal_step(_planner_evidence(state))
+            if step is None:
+                break
+
+            entry = step.to_dict()
+            entry["index"] = index + 1
+            self.print_info_message(
+                message=f"Step {index + 1}: {step.title}", file_path=step.reason
+            )
+            if confirm is not None and not confirm(step):
+                entry["status"] = "declined"
+                entry["detail"] = "operator declined this step"
+                trace.append(entry)
+                payload["status"] = "stopped"
+                break
+
+            try:
+                result = dispatch(
+                    step,
+                    state=state,
+                    directory=directory,
+                    scope=scope,
+                    interface=interface,
+                    zone=zone,
+                    nameservers=list(nameservers),
+                    realm=realm,
+                    dc_host=dc_host,
+                    full_range=full_range,
+                    expected_ports=list(expected_ports),
+                    allow_secret_dumping=allow_secret_dumping,
+                    va_runner=va_runner,
+                )
+            except Exception as error:  # noqa: BLE001 - one stage must not end the chain
+                entry["status"] = "failed"
+                entry["detail"] = f"{type(error).__name__}: {error}"
+                trace.append(entry)
+                payload["limitations"].append(
+                    f"step {entry['index']} ({step.stage}) failed: {error}"
+                )
+                payload["status"] = "partial"
+                break
+
+            produced = _advance_evidence(state, step, result, directory)
+            entry["status"] = str((result or {}).get("status") or "completed")
+            entry["produced"] = produced
+            entry["evidence_after"] = dict(state)
+            trace.append(entry)
+            if produced.get("artifact"):
+                payload["artifacts"][step.stage] = produced["artifact"]
+
+        payload["evidence"] = dict(state)
+        payload["remaining"] = [
+            step.to_dict() for step in plan_internal_chain(_planner_evidence(state))
+        ]
+        # Retain the reasoning, not just the results: what ran, why it was chosen
+        # and what it left undone is the part a reader cannot reconstruct from the
+        # artifacts alone.
+        try:
+            trace_path = directory / "internal_guidance.json"
+            trace_path.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False, default=str) + "\n",
+                encoding="utf-8",
+                errors="replace",
+            )
+            payload["artifacts"]["guidance"] = str(trace_path)
+        except Exception:
+            pass
+        self.print_info_message(message=render_guided_trace(payload))
+        return payload
+
+    def _run_guided_stage(self, step: PlanStep, **kwargs: Any) -> dict:
+        """Dispatch one derived step to the stage that implements it."""
+        state = kwargs.get("state") or {}
+        directory = kwargs["directory"]
+        stage = step.stage
+
+        if stage == STAGE_SCAN:
+            payload = self.discover_hosts(
+                candidates=list(state.get("candidates") or []),
+                interface=kwargs.get("interface") or None,
+                output_dir=str(directory),
+            )
+            return payload
+
+        if stage == STAGE_PORTS:
+            payload = self.scan_ports(
+                live_hosts=list(state.get("live_hosts") or []),
+                output_dir=str(directory),
+                full_range=bool(kwargs.get("full_range")),
+                expected_ports=list(kwargs.get("expected_ports") or []),
+            )
+            return payload
+
+        if stage == STAGE_ENUM:
+            return self.run_unauth_enum(
+                hosts=list(state.get("live_hosts") or []),
+                output_dir=str(directory),
+                zone=str(kwargs.get("zone") or ""),
+                nameservers=list(kwargs.get("nameservers") or []),
+                realm=str(kwargs.get("realm") or ""),
+                dc_host=str(kwargs.get("dc_host") or ""),
+            )
+
+        if stage == STAGE_VA:
+            return self._run_guided_va(step, prefer="services", **kwargs)
+
+        if stage == STAGE_TARGETED:
+            # The disclosed endpoints and secrets are a surface too: run the same
+            # pipeline over them rather than only over the bare services.
+            return self._run_guided_va(step, prefer="endpoints", **kwargs)
+
+        if stage == STAGE_CREDENTIALS:
+            return {"status": "skipped", "detail": "credential replay needs a creds file", "findings": []}
+
+        if stage == STAGE_PROOF:
+            return self.assemble_pocs(
+                output_dir=str(directory),
+                unauth=state.get("unauth"),
+                techniques=state.get("techniques"),
+                findings=list(state.get("findings") or []),
+                targets=list(state.get("service_targets") or state.get("live_hosts") or []),
+            )
+
+        return {"status": "skipped", "detail": f"no implementation for stage '{stage}'"}
+
+    def _run_guided_va(self, step: PlanStep, **kwargs: Any) -> dict:
+        """Run the vulnerability pass against the discovered services.
+
+        Every reachable service is a target, so this is where "an IP is up and a
+        service is listening" turns into an assessment of that service rather
+        than a subnet-wide sweep. The tooling lives in the external module's
+        targeted pipeline (probe → TLS → content → nuclei) and its findings
+        already carry proofs.
+        """
+        state = kwargs.get("state") or {}
+        directory = Path(kwargs["directory"])
+        preferred = state.get("endpoint_targets") if kwargs.get("prefer") == "endpoints" else None
+        targets = list(preferred or state.get("service_targets") or [])
+        if not targets:
+            return {
+                "status": "skipped",
+                "detail": "no reachable service URL or host:port to assess",
+                "findings": [],
+            }
+
+        runner = kwargs.get("va_runner") or self._default_va_runner
+        if runner is None:
+            return {
+                "status": "skipped",
+                "detail": (
+                    "the vulnerability pass needs the external targeted pipeline, "
+                    "which is not available in this run"
+                ),
+                "findings": [],
+            }
+        run_dir, results = runner(targets, directory / "va", origin="internal:guided")
+        findings = list((results or {}).get("findings") or [])
+        # Live findings are attached to the state so the proof step can carry
+        # their request/response straight into a PoC.
+        return {
+            "status": "completed",
+            "detail": f"assessed {len(targets)} service target(s)",
+            "findings": findings,
+            "results": results,
+            "artifact": str(run_dir),
+        }
+
+    def _default_va_runner(self, targets: Sequence[str], base_dir: Path, *, origin: str = ""):
+        """The external module's targeted pipeline, imported lazily."""
+        from utils.external.targeted import TargetedSurfaceAssessment
+
+        return TargetedSurfaceAssessment().run(list(targets), Path(base_dir), origin=origin)
 
     # ── Coverage manifest (feeds the integrity gate) ──────────────────────
 
