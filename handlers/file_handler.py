@@ -23,6 +23,7 @@ import pandas
 from handlers.file_selection_mixin import FileSelectionMixin
 from handlers.messages import DisplayHandler
 from utils.shared import Validator
+from utils.shared.output_paths import resolve_output_root, resolve_working_dir
 from utils.shared.text_formatting import (
     beautify_structured_text,
     prepare_text_for_write,
@@ -45,10 +46,10 @@ class FileHandler(FileSelectionMixin, Validator, DisplayHandler):
     def __init__(self) -> None:
         super().__init__()
         self.assessment_domain = ""  # one of [internals, external, mobile]
-        self.working_dir = os.getcwd()
+        self.working_dir = resolve_working_dir()
         self.output_directory = (
             # directory to save our output files
-            f"{self.working_dir}/output_directory"
+            resolve_output_root()
         )
         self.filepath = ""  # full path to a saved file
         self.files = []
@@ -60,8 +61,8 @@ class FileHandler(FileSelectionMixin, Validator, DisplayHandler):
 
     def reset_state(self) -> None:
         """Reset instance state to defaults between runs."""
-        self.working_dir = os.getcwd()
-        self.output_directory = f"{self.working_dir}/output_directory"
+        self.working_dir = resolve_working_dir()
+        self.output_directory = resolve_output_root()
         self.filepath = ""
         self.files = []
         self.live_hosts_file = ""
@@ -72,9 +73,8 @@ class FileHandler(FileSelectionMixin, Validator, DisplayHandler):
     @classmethod
     def reset_class_states(cls):
         """Deprecated — use reset_state() on the instance instead."""
-        working_dir = os.getcwd()
-        cls.working_dir = working_dir
-        cls.output_directory = f"{working_dir}/output_directory"
+        cls.working_dir = resolve_working_dir()
+        cls.output_directory = resolve_output_root()
         cls.filepath = ""
         cls.files = []
         cls.live_hosts_file = ""

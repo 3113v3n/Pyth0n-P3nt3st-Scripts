@@ -7,12 +7,18 @@ from typing import Any
 
 from handlers.navigation import BackToPreviousMenu, sanitize_dialog_input
 from handlers.opentui_menu import build_menu_options, ensure_opentui_menu_enabled, run_opentui_menu
+from utils.shared.output_paths import resolve_output_root
 
 
 class FileSelectionMixin:
     """Mixin that encapsulates file listing/filtering and selection prompts."""
 
-    def create_folder(self, folder_name, search_path="./output_directory"):
+    def create_folder(self, folder_name, search_path=None):
+        # Default to the resolved output root (frozen-aware) rather than a
+        # CWD-relative path, so a frozen binary does not scatter output into
+        # whatever directory it was launched from.
+        if search_path is None:
+            search_path = resolve_output_root()
         self.output_directory = f"{search_path}/{folder_name}"
 
         if not self.check_subdirectory_exists(folder_name, search_path=search_path):
