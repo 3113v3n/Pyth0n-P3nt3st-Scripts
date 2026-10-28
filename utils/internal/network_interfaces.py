@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from typing import TYPE_CHECKING, List, cast
 
 if TYPE_CHECKING:
@@ -78,3 +79,33 @@ def get_network_interfaces() -> List[str]:
     if netifaces is None:
         return []
     return netifaces.interfaces()
+
+
+def get_interface_prefixlen(interface: str) -> int | None:
+    """Return the IPv4 prefix length of *interface*, or None when unavailable.
+
+    Needed to decide whether a target is inside the local broadcast domain: ARP
+    only answers on-link, so probing a routed range with it wastes a process per
+    host and proves nothing.
+    """
+    if netifaces is None:
+        return None
+    try:
+        addresses = netifaces.ifaddresses(interface)
+        ipv4_entries = addresses.get(netifaces.InterfaceType(netifaces.AF_INET), [])
+        for addr in ipv4_entries:
+            # netifaces types its entries as a dict of a fixed set of keys and
+            # omits `netmask`; the field is present at runtime on a configured
+            # interface, which is exactly the case this reads.
+            entry = cast("dict[str, str]", addr)
+            netmask = entry.get("netmask")
+            ip_addr = entry.get("addr")
+            if not netmask or not ip_addr or ip_addr == "127.0.0.1":
+                continue
+            try:
+                return ipaddress.ip_network(f"0.0.0.0/{netmask}").prefixlen
+            except ValueError:
+                continue
+    except (ValueError, KeyError):
+        return None
+    return None

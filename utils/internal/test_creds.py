@@ -44,13 +44,19 @@ class CredentialsUtil(Bcolors):
     )
     NXC_COMMAND_TIMEOUT_SECONDS = 45
 
-    def __init__(self):
+    #: Protocols the replay stage can drive. The module advertised SMB, WinRM,
+    #: LDAP, RDP and SSH while `_protocol` was hardcoded to "smb" and the stage
+    #: was only reachable from the password module — a capability claim the code
+    #: could not honour. Both halves are fixed here.
+    SUPPORTED_PROTOCOLS: tuple[str, ...] = ("smb", "winrm", "ldap", "rdp", "ssh")
+
+    def __init__(self, protocol: str = "smb"):
         super().__init__()
         self.creds_file = ""
         self.target = ""
         self.domain = ""
         self.log_file = "Cred_test.log"
-        self._protocol = "smb"
+        self._protocol = self.set_protocol(protocol)
         self.timer_delay = 5
         self.file_delimiter = ":"
         self.attempts = 0
@@ -67,6 +73,17 @@ class CredentialsUtil(Bcolors):
             "total": 0,
             "started_at": 0.0,
         }
+
+    def set_protocol(self, protocol: str) -> str:
+        """Set the protocol used for credential replay, falling back to SMB.
+
+        An unknown protocol is refused rather than passed to NetExec: a typo
+        there produces a plausible-looking failure for every credential and
+        reads as "no valid credentials" instead of "the command was wrong".
+        """
+        candidate = str(protocol or "").strip().lower()
+        self._protocol = candidate if candidate in self.SUPPORTED_PROTOCOLS else "smb"
+        return self._protocol
 
     def _reset_scan_progress(self) -> None:
         with self._progress_lock:
@@ -149,6 +166,7 @@ class CredentialsUtil(Bcolors):
         output_file: str,
         passlist: str,
         save_dir: str,
+        protocol: str = "",
     ) -> None:
         """Test every credential in *passlist* against *target* via NetExec.
 
@@ -158,12 +176,16 @@ class CredentialsUtil(Bcolors):
             output_file: Path to write successful login lines.
             passlist:    Path to the username:password file.
             save_dir:    Directory to write the full credential test log.
+            protocol:    Optional protocol override (smb/winrm/ldap/rdp/ssh);
+                         defaults to whatever set_protocol() last selected.
         """
         self._reset_scan_progress()
         self.target = target
         self.domain = domain
         self.output_file = output_file
         self.creds_file = passlist
+        if protocol:
+            self.set_protocol(protocol)
         self._nxc_schema_mismatch_seen = False
         self._nxc_env = self._build_nxc_env(save_dir)
         # Reset per-run dedupe state. Previously this persisted across calls, so

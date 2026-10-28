@@ -232,9 +232,33 @@ class NetworkHandler(FileHandler, Commands):
             return self.hosts
         return max(0, self.hosts - len(self.resume_scanned_ips))
 
-    def port_discovery(self):
-        # use masscan to discover open ports if ICMP is blocked
-        pass
+    def port_discovery(
+        self,
+        *,
+        output_dir: str | None = None,
+        full_range: bool = False,
+    ) -> dict:
+        """Run a service inventory against the live hosts this scan found.
+
+        Previously a ``pass`` stub, which left the pipeline with no service
+        inventory at all: nothing to diff against an expected exposure baseline,
+        and nothing for the attack-path analyzer to consume. Hosts are read from
+        the live-host CSV the scan already wrote, so this never re-probes them.
+        """
+        from utils.internal.port_discovery import PortDiscovery
+
+        live_file = ""
+        try:
+            paths = self.get_file_paths()
+            live_file = str(paths.get("live_hosts") or "")
+        except Exception:  # noqa: BLE001 - missing output must not abort the stage
+            live_file = ""
+        hosts = sorted(self._read_ips_from_file(live_file)) if live_file else []
+        directory = Path(
+            output_dir or getattr(self, "output_directory", "") or Path.cwd() / ".tmp"
+        )
+        scanner = PortDiscovery(runner=self)
+        return scanner.scan(hosts, directory, full_range=full_range)
 
     def generate_filename(self, mode: str, is_alive: bool, filename: str) -> str:
         """Generate output filename for live/unresponsive host lists."""
