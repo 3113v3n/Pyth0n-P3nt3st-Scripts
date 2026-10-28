@@ -649,6 +649,9 @@ def test_pentest_agent_run_forces_final_report_from_evidence_when_model_ends_tur
                                     "mitre": "T1557 - Adversary-in-the-Middle",
                                     "detail": "Static evidence indicates trust-manager bypass logic.",
                                     "confirmed": False,
+                                    # The report gate only publishes findings that carry a
+                                    # proof or an artifact citation.
+                                    "artifact": "output_directory/Mobile/Android/demo_taxonomy.json",
                                 }
                             ],
                             "next_actions": [],
@@ -790,6 +793,7 @@ def test_pentest_agent_run_retries_final_report_when_initial_report_drops_findin
                                     "mitre": "T1557 - Adversary-in-the-Middle",
                                     "detail": "Static evidence indicates trust-manager bypass logic.",
                                     "confirmed": False,
+                                    "artifact": "output_directory/Mobile/Android/demo_taxonomy.json",
                                 },
                                 {
                                     "severity": "high",
@@ -797,6 +801,7 @@ def test_pentest_agent_run_retries_final_report_when_initial_report_drops_findin
                                     "mitre": "T1600 - Weaken Encryption",
                                     "detail": "Static evidence indicates ECB cipher usage.",
                                     "confirmed": False,
+                                    "artifact": "output_directory/Mobile/Android/demo_taxonomy.json",
                                 },
                             ],
                             "next_actions": [],
@@ -1185,3 +1190,111 @@ def test_agent_main_run_agent_native_attaches_framework(monkeypatch):
 
     assert captured["framework"] is framework_stub
     assert captured["scope"] == "Assess example.com"
+
+
+# --------------------------------------------------------------------------- #
+# the request decides which toolsets the run is given
+# --------------------------------------------------------------------------- #
+
+
+def _run_agent_for_scope(tmp_path, scope, *, emitted=None):
+    """Run a full agent turn with a recording backend and return (tools offered, agent)."""
+    from agent.pentest_agent import PentestAgent
+    from utils.shared.ai_backends.base import BackendResponse
+
+    offered: dict = {"tools": []}
+
+    class _BackendStub:
+        def chat(self, system, messages, *, tools=None, max_tokens=2048):
+            offered["tools"] = [str(tool.get("name", "")) for tool in (tools or [])]
+            return BackendResponse(text="Assessment complete.", stop_reason="end_turn", tool_calls=[])
+
+        def get_token_usage(self):
+            return {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+
+    class _CfgStub:
+        max_steps = 2
+        max_response_tokens = 512
+        verbose = True
+        backend = "hermes"
+        model = "hermes-agent"
+
+        @staticmethod
+        def is_module_enabled(_module):
+            return True
+
+    agent = PentestAgent.__new__(PentestAgent)
+    agent._backend = _BackendStub()
+    agent._cfg = _CfgStub()
+    agent._workspace = tmp_path
+    agent._memory_dir = tmp_path / ".memory"
+    agent._memory_dir.mkdir(parents=True, exist_ok=True)
+    agent._log_path = None
+    agent._progress_lock = threading.RLock()
+    agent._current_step = 0
+    agent._status_message = ""
+    agent._current_tool = ""
+    agent._last_result_preview = ""
+    agent._last_response_preview = ""
+    agent._scope_preview = ""
+    agent._stop_reason = ""
+    agent._cancel_requested = False
+    agent._transcript_cursor = 0
+    agent._last_scope = ""
+    agent._last_result = None
+    agent._peek_transcript_lines = lambda limit=None: []
+    agent._log_step = lambda step, response: None
+    agent._save_plan = lambda result: None
+    agent._set_progress_state = lambda **kwargs: None
+    agent._print_final = lambda result: None
+    agent._print = (emitted if emitted is not None else []).append
+
+    PentestAgent.run(agent, scope)
+    return offered["tools"], agent
+
+
+def test_a_mobile_request_gives_the_run_only_the_mobile_toolset(tmp_path):
+    tools, agent = _run_agent_for_scope(
+        tmp_path, "Assess the APK at /srv/samples/app.apk\nEnabled assessment modules: mobile."
+    )
+
+    assert agent._run_allowed_modules == {"mobile"}
+    assert "run_mobile_assessment" in tools
+    for withheld in ("run_internal_assessment", "run_external_assessment", "run_vulnerability_assessment",
+                     "run_password_operations"):
+        assert withheld not in tools, withheld
+    # memory, evidence and reporting stay available to every run
+    for shared in ("read_memory", "query_evidence", "final_report"):
+        assert shared in tools
+
+
+def test_an_internal_and_external_request_offers_both_toolsets(tmp_path):
+    tools, agent = _run_agent_for_scope(
+        tmp_path,
+        "Assess 10.10.0.0/24 and example.com\nEnabled assessment modules: internal, external.",
+    )
+
+    assert agent._run_allowed_modules == {"internal", "external"}
+    assert "run_internal_assessment" in tools
+    assert "run_external_assessment" in tools
+    assert "run_mobile_assessment" not in tools
+    assert "run_vulnerability_assessment" not in tools
+
+
+def test_a_scope_without_a_module_line_keeps_the_full_catalog(tmp_path):
+    tools, agent = _run_agent_for_scope(tmp_path, "Have a look at our environment")
+
+    assert agent._run_allowed_modules == set()
+    assert {"run_mobile_assessment", "run_internal_assessment", "run_external_assessment",
+            "run_vulnerability_assessment", "run_password_operations"}.issubset(set(tools))
+
+
+def test_the_transcript_names_the_modules_and_toolsets_it_enabled(tmp_path):
+    emitted: list[str] = []
+    _run_agent_for_scope(
+        tmp_path, "Assess the APK at /tmp/app.apk\nEnabled assessment modules: mobile.", emitted=emitted
+    )
+
+    line = next((entry for entry in emitted if "Modules :" in entry), "")
+    assert "mobile" in line
+    assert "run_mobile_assessment" in line

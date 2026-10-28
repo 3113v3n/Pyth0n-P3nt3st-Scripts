@@ -366,6 +366,11 @@ class En3LAgent:
                         "package_name": str(requested_input.get("package_name", "") or "").strip(),
                         "auth_flow_file": str(requested_input.get("auth_flow_file", "") or "").strip(),
                         "mitm_proxy_file": str(requested_input.get("mitm_proxy_file", "") or "").strip(),
+                        "rea_binary_analysis": bool(requested_input.get("rea_binary_analysis", True)),
+                        "adb_dast": bool(requested_input.get("adb_dast", True)),
+                        "dast_install_package": bool(requested_input.get("dast_install_package", False)),
+                        "dast_execute_frida": bool(requested_input.get("dast_execute_frida", False)),
+                        "frida_evidence_only": bool(requested_input.get("frida_evidence_only", False)),
                     }
 
             if dispatch_payload is not None:

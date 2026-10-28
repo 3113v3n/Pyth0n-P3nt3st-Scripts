@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from utils.shared.evidence_store import EvidenceStore
+from utils.shared.skills import plan_bridges
 
 
 class DecisionEngine:
@@ -12,7 +13,16 @@ class DecisionEngine:
     ranked shortlist of validation actions from current evidence. The LLM can
     still decide how to explain and sequence work, but its candidate set is now
     grounded in code-backed heuristics instead of prompt-only reasoning.
+
+    Cross-module candidates come from the skill registry
+    (:func:`utils.shared.skills.plan_bridges`), so evidence produced by one
+    module is routed to the module whose techniques can act on it — for example
+    an endpoint extracted from an APK is offered to the external module's
+    targeted surface assessment instead of being left as a bare observation.
     """
+
+    #: Confidence floor below which a bridge is not worth proposing.
+    MIN_BRIDGE_CONFIDENCE = 0.6
 
     def __init__(self, store: EvidenceStore) -> None:
         self.store = store
@@ -26,6 +36,10 @@ class DecisionEngine:
     ) -> list[dict[str, Any]]:
         active_module = str(module or "").strip().lower()
         candidates: list[dict[str, Any]] = []
+
+        # Cross-module bridges first: they represent evidence that already exists
+        # and can be pushed further by another module's techniques.
+        candidates.extend(self._recommend_cross_module_bridges(active_module))
 
         if active_module == "external":
             candidates.extend(self._recommend_external_validations())
@@ -107,10 +121,16 @@ class DecisionEngine:
 
     def _recommend_mobile_followups(self) -> list[dict[str, Any]]:
         candidates: list[dict[str, Any]] = []
+        # Cross-module first: an endpoint lifted out of the application should be
+        # validated with the external module's techniques, not just fetched.
+        candidates.extend(self._recommend_cross_module_bridges("mobile"))
         for record in self.store.query(kind="url", module="mobile", limit=10):
             url = str(record.get("value", "") or "").strip()
             if not url:
                 continue
+            if any(url in str(item.get("evidence")) for item in candidates):
+                # Already covered by a richer cross-module candidate.
+                break
             candidates.append(
                 {
                     "priority": "high",
@@ -124,6 +144,44 @@ class DecisionEngine:
             )
             break
         return candidates
+
+    def _recommend_cross_module_bridges(self, active_module: str) -> list[dict[str, Any]]:
+        """Turn cross-module bridge plans into ranked next-step candidates."""
+        try:
+            plans = plan_bridges(self.store, module=active_module or None, limit=4)
+        except Exception:
+            return []
+        candidates: list[dict[str, Any]] = []
+        for plan in plans:
+            if plan.confidence < self.MIN_BRIDGE_CONFIDENCE:
+                continue
+            candidates.append(
+                {
+                    "priority": plan.priority,
+                    "module": plan.module,
+                    "tool_name": plan.tool_name,
+                    "arguments": dict(plan.arguments),
+                    "action": (
+                        f"Run {plan.skill} against "
+                        f"{self._target_hint(plan.arguments)} to validate this evidence with a captured proof."
+                    ),
+                    "reason": plan.reason,
+                    "evidence": list(plan.evidence),
+                    "skill": plan.skill,
+                    "origin": plan.origin,
+                }
+            )
+        return candidates
+
+    @staticmethod
+    def _target_hint(arguments: dict[str, Any]) -> str:
+        targets = arguments.get("targets")
+        if isinstance(targets, (list, tuple)) and targets:
+            first = str(targets[0])
+            if len(targets) > 1:
+                return f"{first} (+{len(targets) - 1} more)"
+            return first
+        return str(arguments.get("domain") or arguments.get("path") or "the supplied target")
 
     def _recommend_internal_followups(self) -> list[dict[str, Any]]:
         attack_paths = self.store.summary_by_kind(module="internal").get("attack_path", 0)

@@ -77,7 +77,11 @@ def _probe_config() -> tuple[str, str, str, dict[str, bool]]:
         auth = cfg.auth_status()
         return cfg.backend, cfg.model, auth, cfg.modules_enabled
     except Exception:
-        return "anthropic", "claude-opus-4-6", "MISSING", {m: True for m in MODULE_INFO}
+        # Config could not be read: report the default backend rather than
+        # pinning the operator to a provider they never chose.
+        from utils.shared.agent_config import DEFAULT_BACKEND
+
+        return DEFAULT_BACKEND, "hermes-agent", "not_required", {m: True for m in MODULE_INFO}
 
 
 def _auth_ready(auth_status: str) -> bool:
@@ -502,14 +506,14 @@ def _run_agent_tui(scope: str, *, active_modules: list[str] | None = None) -> No
         ScreenHandler.show_text_viewer(
             title="En3L Agent Error",
             prompt="The autonomous agent could not continue.",
-            body=str(exc),
+            body=DisplayHandler.with_captured_output(str(exc)),
             subtitle="Runtime error",
         )
     except Exception as exc:
         ScreenHandler.show_text_viewer(
             title="En3L Agent Error",
             prompt="The autonomous agent encountered an unexpected error.",
-            body=str(exc),
+            body=DisplayHandler.with_captured_output(str(exc)),
             subtitle="Unexpected error",
         )
     finally:

@@ -13,7 +13,7 @@ Usage
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .base import BackendResponse, BaseBackend, ToolCall
 
@@ -25,6 +25,7 @@ __all__ = [
     "BackendResponse",
     "ToolCall",
     "load_backend",
+    "describe_autonomy",
     "SUPPORTED_BACKENDS",
 ]
 
@@ -38,10 +39,33 @@ SUPPORTED_BACKENDS: list[str] = [
 ]
 
 
+
+def describe_autonomy(ai_client: Any | None) -> str:
+    """The selected backend's agent mode, empty for backends that are not agents.
+
+    Accepts the AI client itself, or anything that holds one (the framework
+    passes its agent, whose ``_ai_client`` owns the backend). Used by the runtime
+    surfaces so a Hermes selection reads as an independent agent with its own
+    bounded tool loop, rather than just another provider name.
+    """
+    backend = getattr(ai_client, "_backend", None)
+    if backend is None:
+        backend = getattr(getattr(ai_client, "_ai_client", None), "_backend", None)
+    summariser = getattr(backend, "autonomy_summary", None)
+    if not callable(summariser):
+        return ""
+    try:
+        return str(summariser() or "")
+    except Exception:
+        return ""
+
+
 def load_backend(cfg: "AgentConfig") -> BaseBackend:
     """Instantiate and return the backend described by *cfg*."""
 
-    backend = (cfg.backend or "anthropic").lower()
+    from utils.shared.agent_config import DEFAULT_BACKEND
+
+    backend = (cfg.backend or DEFAULT_BACKEND).lower()
 
     if backend == "anthropic":
         from .anthropic_backend import AnthropicBackend
@@ -97,6 +121,13 @@ def load_backend(cfg: "AgentConfig") -> BaseBackend:
         return HermesBackend(
             model=cfg.model,
             max_context_chars=cfg.max_context_chars,
+            autonomous=getattr(cfg, "hermes_autonomous", True),
+            toolsets=getattr(cfg, "hermes_toolsets", ""),
+            max_turns=getattr(cfg, "hermes_max_turns", 0),
+            run_budget_seconds=getattr(cfg, "hermes_run_budget", 0),
+            auto_approve=getattr(cfg, "hermes_auto_approve", True),
+            timeout=getattr(cfg, "hermes_timeout", 1800),
+            skills=getattr(cfg, "hermes_skills", ""),
         )
 
     raise ValueError(

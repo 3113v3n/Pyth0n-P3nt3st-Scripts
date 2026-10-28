@@ -23,6 +23,10 @@ def test_pentest_ai_uses_hermes_bridge_backend_when_configured(monkeypatch):
 
     bridge = _BridgeStub()
     monkeypatch.setenv("PENTEST_AI_BACKEND", "hermes")
+    # one-turn tool-router contract: independent-agent mode is covered in
+    # tests/test_hermes_backend_autonomy.py
+    monkeypatch.setenv("PENTEST_HERMES_AUTONOMOUS", "0")
+    monkeypatch.setenv("PENTEST_HERMES_SKILLS", "android-app-request-crypto-poc")
     monkeypatch.setenv("PENTEST_AI_MODEL", "hermes-agent")
     monkeypatch.setattr("utils.shared.hermes_bridge.HermesBridge", lambda: bridge)
 
@@ -32,7 +36,9 @@ def test_pentest_ai_uses_hermes_bridge_backend_when_configured(monkeypatch):
     assert ai.enabled is True
     assert result == "hermes summary"
     assert bridge.calls
-    assert bridge.calls[0]["skills"] == ["hermes-agent"]
+    # skills are configured (hermes.skills), never inferred from the model name:
+    # the harness refuses a name it does not know with `unknown_skill`
+    assert bridge.calls[0]["skills"] == ["android-app-request-crypto-poc"]
     # Host addresses are masked to their network prefix before egress.
     assert "10.0.x.x" in bridge.calls[0]["prompt"]
     assert "10.0.0.1" not in bridge.calls[0]["prompt"]
@@ -51,11 +57,13 @@ def test_hermes_backend_uses_bridge_with_skill_and_returns_output(monkeypatch):
 
     monkeypatch.setattr("utils.shared.hermes_bridge.HermesBridge", lambda: _BridgeStub())
 
-    backend = hermes_backend_module.HermesBackend(model="hermes-agent")
+    backend = hermes_backend_module.HermesBackend(
+        model="hermes-agent", autonomous=False, skills="android-app-request-crypto-poc"
+    )
     result = backend.ask("system context", "user scope")
 
     assert result == "bridge ok"
-    assert captured["skills"] == ["hermes-agent"]
+    assert captured["skills"] == ["android-app-request-crypto-poc"]
     assert "system context" in captured["prompt"]
     assert "user scope" in captured["prompt"]
 
@@ -77,7 +85,7 @@ def test_hermes_backend_chat_parses_json_tool_calls(monkeypatch):
 
     monkeypatch.setattr("utils.shared.hermes_bridge.HermesBridge", lambda: _BridgeStub())
 
-    backend = hermes_backend_module.HermesBackend(model="hermes-agent")
+    backend = hermes_backend_module.HermesBackend(model="hermes-agent", autonomous=False)
     response = backend.chat(
         "system context",
         [{"role": "user", "content": "Assess /tmp/demo.apk"}],
@@ -113,7 +121,7 @@ def test_hermes_backend_chat_parses_final_report_payload(monkeypatch):
 
     monkeypatch.setattr("utils.shared.hermes_bridge.HermesBridge", lambda: _BridgeStub())
 
-    backend = hermes_backend_module.HermesBackend(model="hermes-agent")
+    backend = hermes_backend_module.HermesBackend(model="hermes-agent", autonomous=False)
     response = backend.chat(
         "system context",
         [{"role": "user", "content": "Assess /tmp/demo.apk"}],

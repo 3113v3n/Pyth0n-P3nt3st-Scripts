@@ -76,7 +76,11 @@ class PentestAI:
         except Exception as exc:
             self._cfg    = None  # type: ignore[assignment]
             self.model   = model
-            self.backend = "anthropic"
+            # Name the backend we would have used, not a provider the operator
+            # never selected: this value is reported as the run's backend.
+            from utils.shared.agent_config import DEFAULT_BACKEND
+
+            self.backend = DEFAULT_BACKEND
             self.enabled = False
             self.startup_notice = (
                 "warning",

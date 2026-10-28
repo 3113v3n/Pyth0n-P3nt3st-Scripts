@@ -8,7 +8,7 @@ Usage
 -----
     from utils.shared.agent_config import AgentConfig
     cfg = AgentConfig.load()
-    print(cfg.backend)   # "anthropic" | "openai" | "deepseek" | ...
+    print(cfg.backend)   # "hermes" (default) | "anthropic" | "openai" | ...
     print(cfg.model)     # resolved model for the active backend
 """
 
@@ -34,6 +34,24 @@ _DEFAULT_AGENT_CONFIG = _PROJECT_ROOT / "config" / "agent.yaml"
 _DEFAULT_DOTENV       = _PROJECT_ROOT / ".env"
 _DEFAULT_CLAUDE_CREDS = Path.home() / ".claude" / ".credentials.json"
 _DEFAULT_CODEX_CONFIG = Path.home() / ".codex" / "config.toml"
+
+#: Backend used when neither `PENTEST_AI_BACKEND` nor `backend:` in the config
+#: file names one. The local Hermes runtime is the default because it needs no
+#: API key and no account credit — a framework whose first run fails on billing
+#: is a framework nobody gets to evaluate.
+DEFAULT_BACKEND = "hermes"
+
+#: Last-resort model per backend, used only when `PENTEST_AI_MODEL`, the config
+#: file's `models:` map and the backend's own discovery all come up empty. A
+#: single global fallback would hand one backend's model name to another.
+_DEFAULT_MODELS: dict[str, str] = {
+    "hermes":    "hermes-agent",
+    "anthropic": "claude-opus-4-6",
+    "openai":    "gpt-4o",
+    "deepseek":  "deepseek-chat",
+    "gemini":    "gemini-1.5-pro",
+    "ollama":    "llama3.1",
+}
 
 
 def _resolve_path(env_var: str, default: Path) -> Path:
@@ -226,8 +244,8 @@ class AgentConfig:
     """Resolved configuration for the En3L pentest agent."""
 
     # Core
-    backend: str = "anthropic"
-    model:   str = "claude-opus-4-6"
+    backend: str = "hermes"
+    model:   str = "hermes-agent"
 
     # Per-backend models map
     models: dict[str, str] = field(default_factory=dict)
@@ -257,10 +275,30 @@ class AgentConfig:
         "va": True, "password": True,
     })
 
+    # Hermes runtime backend: when the harness is the selected backend it can run
+    # as an independent agent (its own toolsets, its own turn budget) instead of a
+    # one-turn text router. Mirrors config/agent.yaml `hermes:`.
+    hermes_autonomous:     bool = True
+    hermes_toolsets:       str  = ""
+    hermes_max_turns:      int  = 0
+    hermes_run_budget:     int  = 0
+    hermes_auto_approve:   bool = True
+    hermes_timeout:        int  = 1800
+    hermes_skills:         str  = ""
+
     # Analysis
     mobile_taxonomy_profile: str  = "balanced"
     va_executive_summary:    bool = True
     password_sample_limit:   int  = 50
+
+    # Mobile binary analysis (REA) and device-backed DAST (ADB).
+    # Mirrors config/agent.yaml `mobile:`; the mobile module uses the same
+    # defaults when a dispatch payload does not override them.
+    mobile_rea_binary_analysis: bool = True
+    mobile_adb_dast:            bool = True
+    mobile_dast_install_package: bool = False
+    mobile_dast_execute_frida:   bool = False
+    mobile_frida_evidence_only:  bool = False
 
     # Output
     output_base_dir: str = "output_directory"
@@ -304,19 +342,20 @@ class AgentConfig:
         # 1. Backend — env wins
         backend = (
             os.environ.get("PENTEST_AI_BACKEND", "")
-            or str(raw.get("backend", "anthropic"))
-        ).strip().lower() or "anthropic"
+            or str(raw.get("backend", DEFAULT_BACKEND))
+        ).strip().lower() or DEFAULT_BACKEND
 
         # 2. Models map
         models_map: dict[str, str] = {}
         for k, v in (raw.get("models") or {}).items():
             models_map[str(k).strip()] = str(v or "").strip()
 
-        # 3. Resolved model for active backend — env wins
+        # 3. Resolved model for active backend — env wins, then the config's
+        #    per-backend map, then the backend's own last-resort default.
         model = (
             os.environ.get("PENTEST_AI_MODEL", "")
             or models_map.get(backend, "")
-            or "claude-opus-4-6"
+            or _DEFAULT_MODELS.get(backend, "")
         ).strip()
 
         # 4. API key env var name for active backend
@@ -387,6 +426,49 @@ class AgentConfig:
         va_executive_summary    = bool(analysis_cfg.get("va_executive_summary", True))
         password_sample_limit   = int(analysis_cfg.get("password_sample_limit", 50) or 50)
 
+        # 10b. Mobile binary analysis + DAST toggles
+        mobile_cfg = raw.get("mobile") or {}
+        mobile_rea_binary_analysis = bool(mobile_cfg.get("rea_binary_analysis", True))
+        mobile_adb_dast = bool(mobile_cfg.get("adb_dast", True))
+        mobile_dast_install_package = bool(mobile_cfg.get("dast_install_package", False))
+        mobile_dast_execute_frida = bool(mobile_cfg.get("dast_execute_frida", False))
+        mobile_frida_evidence_only = bool(mobile_cfg.get("frida_evidence_only", False))
+
+        # 10c. Hermes runtime backend (independent-agent mode)
+        hermes_cfg = raw.get("hermes") or {}
+
+        def _hermes_flag(env_name: str, key: str, default: bool) -> bool:
+            raw_env = os.environ.get(env_name, "").strip().lower()
+            if raw_env:
+                return raw_env in {"1", "true", "yes", "on"}
+            return bool(hermes_cfg.get(key, default))
+
+        def _hermes_number(env_name: str, key: str, default: int) -> int:
+            raw_env = os.environ.get(env_name, "").strip()
+            if raw_env:
+                try:
+                    return max(0, int(raw_env))
+                except ValueError:
+                    return default
+            try:
+                return max(0, int(hermes_cfg.get(key, default) or default))
+            except (TypeError, ValueError):
+                return default
+
+        hermes_autonomous = _hermes_flag("PENTEST_HERMES_AUTONOMOUS", "autonomous", True)
+        hermes_toolsets = (
+            os.environ.get("PENTEST_HERMES_TOOLSETS", "").strip()
+            or str(hermes_cfg.get("toolsets", "") or "").strip()
+        )
+        hermes_max_turns = _hermes_number("PENTEST_HERMES_MAX_TURNS", "max_turns", 0)
+        hermes_run_budget = _hermes_number("PENTEST_HERMES_RUN_BUDGET", "run_budget_seconds", 0)
+        hermes_auto_approve = _hermes_flag("PENTEST_HERMES_AUTO_APPROVE", "auto_approve", True)
+        hermes_skills = (
+            os.environ.get("PENTEST_HERMES_SKILLS", "").strip()
+            or str(hermes_cfg.get("skills", "") or "").strip()
+        )
+        hermes_timeout = _hermes_number("PENTEST_HERMES_TIMEOUT", "timeout_seconds", 1800) or 1800
+
         # 11. Output
         output_cfg = raw.get("output") or {}
         output_base_dir = str(output_cfg.get("base_dir", "output_directory") or "output_directory")
@@ -412,6 +494,18 @@ class AgentConfig:
             mobile_taxonomy_profile=mobile_taxonomy_profile,
             va_executive_summary=va_executive_summary,
             password_sample_limit=password_sample_limit,
+            hermes_autonomous=hermes_autonomous,
+            hermes_toolsets=hermes_toolsets,
+            hermes_max_turns=hermes_max_turns,
+            hermes_run_budget=hermes_run_budget,
+            hermes_auto_approve=hermes_auto_approve,
+            hermes_timeout=hermes_timeout,
+            hermes_skills=hermes_skills,
+            mobile_rea_binary_analysis=mobile_rea_binary_analysis,
+            mobile_adb_dast=mobile_adb_dast,
+            mobile_dast_install_package=mobile_dast_install_package,
+            mobile_dast_execute_frida=mobile_dast_execute_frida,
+            mobile_frida_evidence_only=mobile_frida_evidence_only,
             output_base_dir=output_base_dir,
             plan_file=plan_file,
             agent_log=agent_log,

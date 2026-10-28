@@ -37,14 +37,19 @@
 # Override with: PENTEST_AI_BACKEND=<value>
 #
 # Supported values:
+#   hermes      — (default) Local Hermes runtime. No API key and no account
+#                 credit required. Defaults to independent-agent mode: the
+#                 harness runs its own tool loop (see the `hermes:` section below)
+#                 and En3L consumes its report. Its token spend is reported back
+#                 through the stream-json result record, so budgets and the usage
+#                 rail work on this backend too.
 #   anthropic   — Claude (Opus, Sonnet, Haiku) via Anthropic API
 #   openai      — GPT-4o, GPT-4, GPT-3.5 via OpenAI API
 #   deepseek    — DeepSeek-V3, DeepSeek-R1 (OpenAI-compatible API)
 #   gemini      — Gemini 1.5 Pro/Flash via Google AI Studio
 #   ollama      — Any local model via Ollama (OpenAI-compatible, no key needed)
-#   hermes      — Route through local Hermes runtime (multi-provider proxy)
 # -----------------------------------------------------------------------------
-backend: anthropic
+backend: hermes
 
 # -----------------------------------------------------------------------------
 # Model Selection (per backend)
@@ -79,6 +84,68 @@ endpoints:
   openai:   ""                       # empty = default OpenAI endpoint
   # Any OpenAI-compatible endpoint (LM Studio, vLLM, OpenRouter):
   # custom:  http://localhost:1234/v1
+
+# -----------------------------------------------------------------------------
+# Hermes Runtime Backend (used when backend: hermes)
+# -----------------------------------------------------------------------------
+# The harness can run as an independent agent: its own toolsets, its own turns,
+# its own time budget. En3L hands it the assessment task and consumes the report
+# plus the tool transcript. Every override has an env var.
+#
+# SECURITY: auto_approve maps to `hermes chat --yolo`. It is required for an
+# unattended run — there is no TTY to answer a tool-approval prompt — so it is on
+# by default; set it false (or PENTEST_HERMES_AUTO_APPROVE=0) to require
+# approvals, which then stops the harness at the first tool call.
+hermes:
+  # true  = independent agent (own tool loop, multi-turn)
+  # false = single-turn tool router (En3L's tool catalog rendered into the prompt)
+  autonomous: true                              # PENTEST_HERMES_AUTONOMOUS
+
+  # Comma-separated harness toolsets to enable. Empty = the harness's defaults.
+  # e.g. "terminal,files,web" — only what the assessment actually needs.
+  toolsets: ""                                  # PENTEST_HERMES_TOOLSETS
+
+  # Turn ceiling for the harness's own loop (0 = the harness's default)
+  max_turns: 0                                  # PENTEST_HERMES_MAX_TURNS
+
+  # Wall-clock budget for the harness run, in seconds (0 = no budget)
+  run_budget_seconds: 0                         # PENTEST_HERMES_RUN_BUDGET
+
+  # Auto-approve tool calls (--yolo); see the security note above
+  auto_approve: true                            # PENTEST_HERMES_AUTO_APPROVE
+
+  # How long one harness session may take before En3L gives up on it
+  timeout_seconds: 1800                         # PENTEST_HERMES_TIMEOUT
+
+  # Harness skills to preload (comma-separated, empty = none). Not the model name:
+  # the harness refuses names it does not know with `unknown_skill` before it ever
+  # reaches the model, so a rejected name is dropped automatically after the first
+  # refusal instead of failing every call.
+  #
+  # Assessment-relevant skills available to preload:
+  #   apk-external-assessment-delivery — the APK + external-subdomain delivery
+  #                                      workflow end to end (artifact identity,
+  #                                      native/dex scan, device confirmation,
+  #                                      evidence capture, workbook contract) and
+  #                                      the self-review checklist for critiquing a
+  #                                      report someone else produced
+  #   assessment-evidence-integrity   — the publish-time discipline: no artifact no
+  #                                      finding, coverage silence is not a pass,
+  #                                      rating calibration, deliverable survival.
+  #                                      Pairs with the mechanical gate below
+  #   android-app-request-crypto-poc  — reverse an app's request/response crypto to a PoC
+  #   leaked-artifact-assessment      — scope-gated triage of hardcoded endpoints, IPs,
+  #                                      DB/Firebase URLs and secrets surfaced by a scan
+  #                                      (the mobile module produces that evidence; this
+  #                                      skill governs how the agent validates and reports
+  #                                      it — passive by default, outbound probes opt-in)
+  #
+  # The two methodology skills are preloaded by default: they are read-only
+  # reasoning discipline and change nothing about what the run is allowed to
+  # touch. `assessment-evidence-integrity` also tells the agent to run
+  # scripts/verify_assessment_integrity.py before publishing anything — that
+  # gate is what stops a forgotten check from becoming a clean report.
+  skills: "apk-external-assessment-delivery,assessment-evidence-integrity"  # PENTEST_HERMES_SKILLS
 
 # -----------------------------------------------------------------------------
 # Autonomous Agent Loop
@@ -128,6 +195,27 @@ modules:
   external: true
   va:       true
   password: true
+
+# -----------------------------------------------------------------------------
+# Mobile module
+# -----------------------------------------------------------------------------
+# Binary analysis (REA) inspects the shipped package itself: APK/IPA member
+# inventory, native library layout, secrets recovered from the binaries,
+# integrity-control classification (root detection, SSL pinning, anti-debug)
+# and a generated Frida script that navigates those controls. It is read-only,
+# so it defaults on. It needs Node.js/npx on PATH for the pinned
+# `rea-agents@6.7.0` MCP server; without it the stage degrades to an
+# "unavailable" status in the report instead of failing the scan.
+#
+# Device-backed DAST (ADB) runs only when validation_mode includes dynamic and
+# a reachable Android device exists. It reads device state and app behaviour;
+# the two actions that change the device or execute the target are opt-in.
+mobile:
+  rea_binary_analysis: true
+  adb_dast: true
+  dast_install_package: false   # adb install the APK under test (changes the device)
+  dast_execute_frida: false     # attach Frida and load the generated script (executes the target)
+  frida_evidence_only: false    # true = script only from detected controls, no universal hook families
 
 # -----------------------------------------------------------------------------
 # Analysis Profiles (used by domain-specific AI methods)
