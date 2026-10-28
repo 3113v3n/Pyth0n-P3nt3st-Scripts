@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from handlers.messages import DisplayHandler
+from utils.shared.progress_bar import model_name_from, token_usage_snapshot
 from utils.shared.view_modes import VIEW_MODE_TASK
 
 from .domain_recon import DomainRecon
@@ -100,7 +101,8 @@ class ExternalPipeline(DisplayHandler):
             "total_hosts": total,
             "elapsed_seconds": elapsed,
             "recent_items": [],
-            "token_usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            "token_usage": token_usage_snapshot(getattr(self, "ai", None)),
+            "model": model_name_from(getattr(self, "ai", None)),
         }
 
     def run(

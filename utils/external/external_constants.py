@@ -16,6 +16,10 @@ PHASE_SCREENSHOTS = "screenshots"
 PHASE_TAKEOVER = "takeover"
 PHASE_URLS = "urls"
 PHASE_VULNS = "vulns"
+# Endpoint discovery against an explicit surface. Not part of DEFAULT_PHASES:
+# it multiplies request volume, so it is opt-in (and is the default for
+# targeted runs, where the surface is already known and small).
+PHASE_CONTENT = "content"
 
 DEFAULT_PHASES = (
     PHASE_RECON,
