@@ -39,6 +39,16 @@ class MobileAssessment(MobileCommands):
         self.auth_flow_file = data.get("auth_flow_file", "")
         self.mitm_proxy_file = data.get("mitm_proxy_file", "")
 
+        # Binary analysis (REA) and device-backed DAST switches. Both default on:
+        # the REA stage is read-only, and the DAST stage only runs when the
+        # validation mode includes dynamic and a device is reachable. The two
+        # device-changing actions inside DAST stay off unless explicitly enabled.
+        self.rea_binary_analysis = bool(data.get("rea_binary_analysis", True))
+        self.adb_dast = bool(data.get("adb_dast", True))
+        self.dast_install_package = bool(data.get("dast_install_package", False))
+        self.dast_execute_frida = bool(data.get("dast_execute_frida", False))
+        self.frida_evidence_only = bool(data.get("frida_evidence_only", False))
+
     def _inspect_files(self, test_domain: str, operating_system: str):
         """Execute the mobile application testing module
         :param test_domain: Test domain

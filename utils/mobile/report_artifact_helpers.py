@@ -20,6 +20,17 @@ def build_artifact_paths(basename: Path) -> dict[str, Path]:
         "summary": Path(f"{base}_summary.json"),
         "taxonomy": Path(f"{base}_masvs_mastg.json"),
         "dynamic_validation": Path(f"{base}_dynamic_validation.json"),
+        # Classified endpoint inventory — the hand-off artifact that lets other
+        # modules validate endpoints found inside the application.
+        "endpoints": Path(f"{base}_endpoints.json"),
+        # REA binary analysis: combined JSON, human report, byte-scan secrets and
+        # the generated Frida navigation script.
+        "binary_analysis": Path(f"{base}_rea_binary_analysis.json"),
+        "binary_report": Path(f"{base}_binary_report.md"),
+        "frida_script": Path(f"{base}_frida_bypass.js"),
+        "binary_secrets": Path(f"{base}_binary_secrets.txt"),
+        # Device-backed DAST (ADB) report.
+        "adb_dast": Path(f"{base}_adb_dast.json"),
     }
 
 
@@ -28,8 +39,13 @@ def write_taxonomy_report(taxonomy_file: Path, taxonomy_report: dict) -> int:
     entries = taxonomy_report.get("entries") or []
     if not entries:
         return 0
-    taxonomy_file.write_text(
-        json.dumps(taxonomy_report, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    # ensure_ascii=False keeps the report readable, but evidence lifted out of
+    # obfuscated smali can carry an unpaired surrogate that UTF-8 cannot encode.
+    # Escaping is the fallback so the artifact is always written.
+    try:
+        payload = json.dumps(taxonomy_report, indent=2, ensure_ascii=False)
+        payload.encode("utf-8")
+    except UnicodeEncodeError:
+        payload = json.dumps(taxonomy_report, indent=2, ensure_ascii=True)
+    taxonomy_file.write_text(payload, encoding="utf-8")
     return len(entries)

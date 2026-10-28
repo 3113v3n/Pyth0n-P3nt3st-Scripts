@@ -361,6 +361,116 @@ class MobileStaticScanConstants:
             "low",
             re.compile(r"(?i)\bsendbroadcast\s*\("),
         ),
+        # ── Modern Android attack techniques (2024-2026 relevance) ──────────
+        # Intent redirection (CWE-926): an extra extracted from an inbound
+        # Intent is handed straight to startActivity/startService, letting a
+        # malicious app reach components that are not exported themselves.
+        (
+            "intent_security",
+            "Potential Intent Redirection Into Internal Component",
+            "high",
+            re.compile(
+                r"(?is)get(?:parcelable|serializable|extras?)[a-z]*\s*\([^\n]{0,160}?"
+                r"\bstart(?:activity|activityforresult|service|foregroundservice)\s*\("
+            ),
+        ),
+        # Mutable PendingIntents can be re-filled or hijacked by another app.
+        # Presence only: the analyst must confirm whether FLAG_IMMUTABLE is set
+        # (mandatory for apps targeting Android 12+).
+        (
+            "intent_security",
+            "PendingIntent Mutability Review Required",
+            "low",
+            re.compile(r"(?i)\bpendingintent\.get(?:activity|activities|broadcast|service|foregroundservice)\s*\("),
+        ),
+        # Loading executable code at runtime defeats static review and is the
+        # standard delivery mechanism for droppers and overlay malware.
+        (
+            "code_integrity",
+            "Dynamic Code Loading",
+            "medium",
+            re.compile(r"(?i)\b(?:inmemorydexclassloader|dexclassloader|pathclassloader|baseloader)\s*\("),
+        ),
+        # Accessibility abuse powers overlay (ATS) credential theft in banking
+        # trojans — the service can read and click on behalf of the user.
+        (
+            "overlay",
+            "Accessibility Service Declared (Overlay Abuse Vector)",
+            "medium",
+            re.compile(r"(?i)\b(?:bind_accessibility_service|accessibilityservice|setaccessibilityfocus)\b"),
+        ),
+        # Overlay/tapjacking protection explicitly disabled on a view.
+        (
+            "overlay",
+            "Tapjacking Protection Explicitly Disabled",
+            "medium",
+            re.compile(r"(?i)setfiltertoucheswhenobscured\s*\(\s*false\s*\)"),
+        ),
+        # Screen capture lets a hostile process read the rendered UI (OTPs).
+        (
+            "privacy",
+            "Screen Capture Capability (MediaProjection)",
+            "medium",
+            re.compile(r"(?i)\b(?:mediaprojection|createvirtualdisplay|createscreencaptureintent)\b"),
+        ),
+        # Clipboard reads are a live OTP/interception vector on Android 10+.
+        (
+            "privacy",
+            "Clipboard Read (Potential OTP Interception)",
+            "low",
+            re.compile(r"(?i)\b(?:getprimaryclip|primaryclip|clipboardmanager|setprimaryclip)\b"),
+        ),
+        # Provider path traversal: user-controlled filename concatenated into
+        # the file lookup performed by openFile().
+        (
+            "data_access",
+            "ContentProvider openFile Path Concatenation",
+            "high",
+            re.compile(r"(?i)openfile\s*\([^\n]{0,140}(?:\+|\.concat)\s*[^\n]{0,100}\)"),
+        ),
+        # Embedded cloud backend configuration: the starting point for the
+        # mobile -> external validation bridge.
+        (
+            "cloud_config",
+            "Embedded Cloud Backend Configuration",
+            "medium",
+            re.compile(
+                r"(?i)(?:firebaseio\.com|firebasedatabase\.app|firebase_database_url|"
+                r"google-services|s3\.amazonaws\.com|storage\.googleapis\.com|"
+                r"blob\.core\.windows\.net)"
+            ),
+        ),
+        # Third-party SDK tokens are commonly extracted from repackaged apps.
+        (
+            "hardcoded_secret",
+            "Embedded Third-Party SDK Token",
+            "medium",
+            re.compile(r"(?i)\b(?:facebook_app_id|facebook_client_token|fb_[a-z_]*token|twitter_consumer_secret)\b"),
+        ),
+        # ── iOS ─────────────────────────────────────────────────────────────
+        # App Transport Security relaxed: the modern equivalent of allowing
+        # cleartext on iOS.
+        (
+            "transport_security",
+            "iOS App Transport Security Relaxed",
+            "high",
+            re.compile(r"(?i)\bnsallowsarbitraryloads(?:inwebcontent|forlocalnetworking|inmedia|forwebsockets)?\b"),
+        ),
+        # Keychain items accessible while the device is locked (including from
+        # a backup) are readable by anyone holding the device.
+        (
+            "hardcoded_secret",
+            "iOS Keychain Item Accessible Always",
+            "high",
+            re.compile(r"(?i)\bksecattraccessible(?:always|always[b]?)\b"),
+        ),
+        # UIWebView is deprecated and carries unfixed legacy issues.
+        (
+            "webview",
+            "Deprecated UIWebView Usage",
+            "medium",
+            re.compile(r"(?i)\buiwebview\b"),
+        ),
     ]
 
     SEVERITY_WEIGHTS = {

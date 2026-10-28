@@ -142,6 +142,12 @@ class MobileReportingMixin:
             "integrity": ("MASVS-RESILIENCE", "MASTG-RESILIENCE"),
             "api_key_exposure": ("MASVS-AUTH", "MASTG-AUTH"),
             "logging": ("MASVS-PRIVACY", "MASTG-PRIVACY"),
+            # Categories introduced by the modern-technique check set below.
+            "code_integrity": ("MASVS-RESILIENCE", "MASTG-RESILIENCE"),
+            "overlay": ("MASVS-PLATFORM", "MASTG-PLATFORM"),
+            "privacy": ("MASVS-PRIVACY", "MASTG-PRIVACY"),
+            "cloud_config": ("MASVS-STORAGE", "MASTG-STORAGE"),
+            "transport_security": ("MASVS-NETWORK", "MASTG-NETWORK"),
         }
 
         if category in category_rules:
@@ -328,7 +334,7 @@ class MobileReportingMixin:
         unique_lines = list(dict.fromkeys(filtered_lines))
 
         count = 0
-        with path.open("w", encoding="utf-8") as fh:
+        with path.open("w", encoding="utf-8", errors="replace") as fh:
             for line in unique_lines:
                 fh.write(f"{line}\n")
                 count += 1
@@ -347,7 +353,7 @@ class MobileReportingMixin:
         if not deduped_findings:
             return 0
 
-        with path.open("w", encoding="utf-8") as fh:
+        with path.open("w", encoding="utf-8", errors="replace") as fh:
             fh.write(f"{self._header('Hardcoded Secrets / Sensitive Data Findings')}\n\n")
             fh.write(f"  Severity Breakdown\n  {'=' * 60}\n")
             fh.write(f"{self._severity_summary_table(deduped_findings)}\n\n")
@@ -497,7 +503,7 @@ class MobileReportingMixin:
             key=lambda kv: -max(sev_weight.get(f.severity.lower(), 0) for f in kv[1]),
         )
 
-        with path.open("w", encoding="utf-8") as fh:
+        with path.open("w", encoding="utf-8", errors="replace") as fh:
             fh.write(f"{self._header(report_title)}\n\n")
             fh.write(f"  Severity Breakdown\n  {'=' * 60}\n")
             fh.write(f"{self._severity_summary_table(deduped_findings)}\n\n")
@@ -529,7 +535,7 @@ class MobileReportingMixin:
 
         unique_blocks = list(dict.fromkeys(blocks))
 
-        with path.open("w", encoding="utf-8") as fh:
+        with path.open("w", encoding="utf-8", errors="replace") as fh:
             fh.write(f"{MobileReportingMixin._header('API Key Checklist')}\n")
             for index, block in enumerate(unique_blocks, 1):
                 fh.write(f"\n{MobileReportingMixin._header(f'API Check {index}')}\n")
@@ -577,7 +583,7 @@ class MobileReportingMixin:
             ),
         )
 
-        with path.open("w", encoding="utf-8") as fh:
+        with path.open("w", encoding="utf-8", errors="replace") as fh:
             fh.write(f"{MobileReportingMixin._header('Base64 Decoded Payloads')}\n\n")
             fh.write(
                 f"  {len(sorted_entries)} unique payload(s) decoded.\n"
@@ -690,7 +696,7 @@ class MobileReportingMixin:
             return 0
 
         written = 0
-        with path.open("w", encoding="utf-8") as fh:
+        with path.open("w", encoding="utf-8", errors="replace") as fh:
             fh.write(f"{MobileReportingMixin._header('Obfuscated String References')}\n")
             for resource_id in sorted(usage):
                 meta = resource_map.get(resource_id, {})
@@ -803,6 +809,28 @@ class MobileReportingMixin:
             f"  Taxonomy tagged  : {summary.get('taxonomy_tagged_count', 0):>6}",
         ]
 
+        binary_analysis = summary.get("binary_analysis") or {}
+        if binary_analysis:
+            lines += [
+                "",
+                "  Binary Analysis (REA)",
+                "  " + "-" * 40,
+                f"  Status           : {binary_analysis.get('status', 'unknown')}",
+                f"  Package members  : {binary_analysis.get('artifact_members', 0):>6}",
+                f"  Native libraries : {binary_analysis.get('native_libraries_analysed', 0):>6} analysed"
+                f" / {binary_analysis.get('native_library_count', 0)} present",
+                f"  Secrets found    : {binary_analysis.get('secret_count', 0):>6}"
+                f"  (carriers: {binary_analysis.get('secret_carrier_count', 0)})",
+                f"  Integrity ctrls  : {len(binary_analysis.get('integrity_controls') or []):>6}",
+                f"  Frida hooks      : {binary_analysis.get('frida_hook_count', 0):>6}",
+            ]
+            if binary_analysis.get("frida_script"):
+                lines.append(f"  Frida script     : {binary_analysis['frida_script']}")
+            if binary_analysis.get("engine_gaps"):
+                lines.append(
+                    f"  Engine gaps      : {', '.join(binary_analysis['engine_gaps'])}"
+                )
+
         if scoring:
             sev_parts = " | ".join(
                 f"{s.upper()}: {sev_breakdown.get(s, 0)}"
@@ -833,6 +861,32 @@ class MobileReportingMixin:
                 ],
             )
             self.print_info_message(taxonomy_message)
+
+        adb_dast = summary.get("adb_dast") or {}
+        if adb_dast:
+            dast_device = adb_dast.get("device") or {}
+            dast_posture = adb_dast.get("device_posture") or {}
+            dast_checks = adb_dast.get("checks") or []
+            dast_message = self._format_kv_block(
+                "Device DAST (ADB)",
+                [
+                    ("status", adb_dast.get("status", "unknown")),
+                    (
+                        "device",
+                        dast_device.get("serial")
+                        or adb_dast.get("device_target")
+                        or "<no device>",
+                    ),
+                    ("package", adb_dast.get("package_name") or "<unknown>"),
+                    ("rooted", dast_posture.get("rooted", False)),
+                    (
+                        "checks_performed",
+                        sum(1 for check in dast_checks if check.get("status") == "performed"),
+                    ),
+                    ("findings", adb_dast.get("finding_count", 0)),
+                ],
+            )
+            self.print_info_message(dast_message)
 
         if summary.get("top_risks"):
             self.print_info_message("Top risk findings:")

@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from utils.shared import Commands
+from utils.shared.commands import COMMAND_TIMEOUT_RETURNCODE
 
 
 class MobileDynamicValidationMixin:
@@ -15,11 +16,17 @@ class MobileDynamicValidationMixin:
     _URL_KEYWORDS = ("bpr", "kcb", "bank", "mobi", "mobile", "rw")
 
     def _run_adb_command(self, args: list[str], *, device_target: str = "", timeout: int = 20):
+        """Run one adb command, degrading to a 124 result instead of raising.
+
+        Every adb call in the mobile module funnels through here, so a hung
+        device command (``am start -W`` on an activity that never reports back
+        is the common one) must not be able to abort the whole assessment.
+        """
         command = ["adb"]
         if device_target:
             command.extend(["-s", device_target])
         command.extend(args)
-        return Commands.execute_command(command, timeout=timeout)
+        return Commands.execute_command_safe(command, timeout=timeout)
 
     def _run_adb_output(self, args: list[str], *, device_target: str = "", timeout: int = 20) -> str:
         result = self._run_adb_command(args, device_target=device_target, timeout=timeout)
@@ -66,7 +73,7 @@ class MobileDynamicValidationMixin:
 
     def _parse_badging(self, application: str | Path) -> dict:
         safe_path = self._validate_dynamic_path(str(application))
-        result = Commands.execute_command(["aapt", "dump", "badging", safe_path], timeout=30)
+        result = Commands.execute_command_safe(["aapt", "dump", "badging", safe_path], timeout=30)
         output = "\n".join(part for part in (result.stdout, result.stderr) if str(part or "").strip())
         package_name = ""
         version_name = ""
@@ -231,12 +238,21 @@ class MobileDynamicValidationMixin:
             else:
                 command = ["shell", "am", "startservice", "-n", f"{package_name}/{component_name}"]
 
-            output = self._run_adb_output(command, device_target=device_target, timeout=20)
+            result = self._run_adb_command(command, device_target=device_target, timeout=20)
+            output = "\n".join(
+                part for part in (result.stdout, result.stderr) if str(part or "").strip()
+            ).strip()
             lowered = output.lower()
-            if any(token in lowered for token in ("permission denial", "not allowed", "securityexception")):
+            # A probe that never reported back, or reported nothing, is not
+            # evidence that the component is reachable — only a real answer is.
+            if int(getattr(result, "returncode", 0) or 0) == COMMAND_TIMEOUT_RETURNCODE:
+                status = "timeout"
+            elif any(token in lowered for token in ("permission denial", "not allowed", "securityexception")):
                 status = "blocked"
             elif any(token in lowered for token in ("error:", "exception", "unable to start", "not found")):
                 status = "failed"
+            elif not lowered:
+                status = "inconclusive"
             else:
                 status = "reachable"
 

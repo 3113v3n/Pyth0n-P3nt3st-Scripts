@@ -30,6 +30,13 @@ def build_reports_map(
     control_count: int,
     taxonomy_tagged_count: int,
     dynamic_validation_status: str = "",
+    endpoints_file: Path | None = None,
+    endpoint_count: int = 0,
+    cloud_endpoint_count: int = 0,
+    binary_analysis: dict | None = None,
+    binary_analysis_file: Path | None = None,
+    binary_report_file: Path | None = None,
+    frida_script_file: Path | None = None,
 ) -> dict[str, str]:
     reports = {}
     if url_count:
@@ -52,6 +59,21 @@ def build_reports_map(
         reports["masvs_mastg"] = str(taxonomy_file)
     if dynamic_validation_status == "validated" and dynamic_validation_file is not None:
         reports["dynamic_validation"] = str(dynamic_validation_file)
+    if endpoint_count and endpoints_file is not None:
+        reports["endpoints"] = str(endpoints_file)
+    # Binary-analysis artifacts are recorded whenever the stage produced evidence,
+    # including the degraded "partial" case (the report still carries the reason).
+    # The compact summary carries the paths the stage actually wrote, so a stage
+    # that produced no script or report does not advertise one.
+    analysis = binary_analysis or {}
+    analysis_status = str(analysis.get("status", "") or "").strip()
+    if analysis_status in {"complete", "partial"}:
+        if binary_analysis_file is not None:
+            reports["binary_analysis"] = str(binary_analysis_file)
+        if binary_report_file is not None and analysis.get("report_path"):
+            reports["binary_report"] = str(binary_report_file)
+        if frida_script_file is not None and analysis.get("frida_script"):
+            reports["frida_script"] = str(frida_script_file)
     return reports
 
 
@@ -103,8 +125,9 @@ def build_scan_summary(
     taxonomy_profile: str,
     taxonomy_tagged_count: int,
     reports: dict[str, str],
+    endpoint_intel: dict | None = None,
 ) -> dict:
-    return {
+    summary = {
         "application": application.name,
         "application_sha256": hashlib.sha256(application.read_bytes()).hexdigest(),
         "platform": platform,
@@ -132,3 +155,16 @@ def build_scan_summary(
         "taxonomy_tagged_count": taxonomy_tagged_count,
         "reports": reports,
     }
+    # Endpoint classification is what enables cross-module follow-up, so it is
+    # recorded in the summary even when the extraction found nothing usable.
+    if endpoint_intel:
+        summary["endpoints"] = {
+            "count": int(endpoint_intel.get("endpoint_count", 0) or 0),
+            "cloud_count": int(endpoint_intel.get("cloud_endpoint_count", 0) or 0),
+            "priority_counts": dict(endpoint_intel.get("priority_counts") or {}),
+            "kind_counts": dict(endpoint_intel.get("kind_counts") or {}),
+            "cloud_endpoints": list(endpoint_intel.get("cloud_endpoints") or []),
+            "externally_verifiable": list(endpoint_intel.get("externally_verifiable") or [])[:25],
+            "focus_tags": list(endpoint_intel.get("focus_tags") or []),
+        }
+    return summary

@@ -59,6 +59,74 @@ def test_decode_leaves_plain_text_alone():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Unpaired surrogates: obfuscated smali really contains them, and one used to
+# abort the whole scan with UnicodeEncodeError while writing the report.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_decode_surrogate_escape_never_returns_an_unpaired_surrogate():
+    from utils.mobile.text_escape_helpers import decode_java_escapes
+
+    # \ud8a3 is a lone high surrogate: chr() would return it, and the result
+    # cannot be encoded as UTF-8.
+    decoded = decode_java_escapes("const-string v6, \"\\ud8a3x\"")
+
+    assert "\ufffd" in decoded
+    assert decoded.encode("utf-8")  # must not raise
+
+
+def test_decode_keeps_valid_unicode_escapes():
+    from utils.mobile.text_escape_helpers import decode_java_escapes
+
+    # Only the surrogate range is rewritten.
+    assert decode_java_escapes("\\u4e2d\\ud7ff\\ue000") == "\u4e2d\ud7ff\ue000"
+
+
+def test_sanitise_utf8_replaces_only_unencodable_code_points():
+    from utils.mobile.text_escape_helpers import sanitise_utf8
+
+    assert sanitise_utf8("plain café") == "plain café"
+    assert sanitise_utf8("bad \ud8a3 tail") == "bad \ufffd tail"
+    assert sanitise_utf8("") == ""
+
+
+def test_humanize_evidence_text_is_always_utf8_encodable():
+    from utils.mobile.text_escape_helpers import humanize_evidence_text
+
+    for raw in (
+        "const-string v6, \"\\ud8a3\"",
+        "raw \ud8a3 without escape hint",
+        REAL_ESCAPED_BLOB,
+    ):
+        humanize_evidence_text(raw).encode("utf-8")
+
+
+def test_integrity_report_writes_surrogate_evidence(tmp_path):
+    from utils.mobile.models import Finding
+    from utils.mobile.reporting import MobileReportingMixin
+
+    class Reporter(MobileReportingMixin):
+        pass
+
+    finding = Finding(
+        category="crypto",
+        title="Weak Cipher Mode (ECB) Usage",
+        severity="high",
+        file="smali_classes3/com/example/h.smali",
+        evidence="const-string v6, \"\\ud8a3\\u0bd6\"",
+    )
+    report = tmp_path / "findings.txt"
+
+    written = Reporter()._write_integrity_report(report, [finding])
+
+    assert written == 1
+    text = report.read_text(encoding="utf-8")
+    assert "Weak Cipher Mode (ECB) Usage" in text
+    assert "\ud8a3" not in text
+    assert text.encode("utf-8")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # humanize_evidence_text
 # ─────────────────────────────────────────────────────────────────────────────
 

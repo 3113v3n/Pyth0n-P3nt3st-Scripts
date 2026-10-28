@@ -77,12 +77,42 @@ _STRAY_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _BINARY_ENTROPY_BITS = 7.0
 
 
+def _code_point(value: int) -> str:
+    """``chr()`` that never produces an unpaired surrogate.
+
+    Obfuscated smali contains escapes such as ``\\ud8a3`` — a lone UTF-16
+    surrogate half. ``chr()`` happily returns it, but the resulting string
+    cannot be encoded as UTF-8, so writing it to a report raised
+    ``UnicodeEncodeError`` and aborted the whole scan. Unpaired surrogates are
+    rendered as U+FFFD instead.
+    """
+    if 0xD800 <= value <= 0xDFFF:
+        return "\ufffd"
+    return chr(value)
+
+
+def sanitise_utf8(text: str) -> str:
+    """Return *text* with any unpaired surrogate replaced by U+FFFD.
+
+    A safety net for every string that reaches a report or a JSON artifact. An
+    unpaired surrogate is the only code point a ``str`` can hold that UTF-8
+    cannot encode (``str.encode("utf-8", "replace")`` would substitute a plain
+    ``?``; U+FFFD keeps the damage visible in the report), so scanning for the
+    surrogate range is exactly "replace what cannot be encoded".
+    """
+    value = str(text or "")
+    if not any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+        return value
+    return "".join("\ufffd" if 0xD800 <= ord(char) <= 0xDFFF else char for char in value)
+
+
 def decode_java_escapes(text: str) -> str:
     """Decode Java/Smali string-literal escape sequences.
 
     Handles ``\\uXXXX`` (and repeated ``u`` forms), octal ``\\NNN`` and the
     simple escapes ``\\t \\n \\r \\b \\f \\0 \\\\ \\' \\"``. Unrecognised escape
-    sequences are preserved verbatim so unrelated backslash text survives.
+    sequences are preserved verbatim so unrelated backslash text survives, and
+    surrogate escapes decode to U+FFFD rather than an unencodable character.
     """
     raw = str(text or "")
     if "\\" not in raw:
@@ -91,11 +121,11 @@ def decode_java_escapes(text: str) -> str:
     def _replace(match: re.Match[str]) -> str:
         unicode_digits = match.group("unicode")
         if unicode_digits:
-            return chr(int(unicode_digits, 16))
+            return _code_point(int(unicode_digits, 16))
         octal_digits = match.group("octal")
         if octal_digits:
             try:
-                return chr(int(octal_digits, 8))
+                return _code_point(int(octal_digits, 8))
             except ValueError:  # pragma: no cover - guarded by the pattern
                 return match.group(0)
         simple = match.group("simple")
@@ -201,7 +231,8 @@ def humanize_evidence_text(text: str | None, max_len: int | None = None) -> str:
     """
     flattened = " ".join(str(text or "").split())
     if not flattened or not _ESCAPE_HINT_RE.search(flattened):
-        return flattened if max_len is None else _truncate(flattened, max_len)
+        safe = sanitise_utf8(flattened)
+        return safe if max_len is None else _truncate(safe, max_len)
 
     decoded = decode_java_escapes(flattened)
     if looks_like_binary(decoded):
@@ -209,6 +240,9 @@ def humanize_evidence_text(text: str | None, max_len: int | None = None) -> str:
     else:
         rendered = " ".join(decoded.split())
 
+    # Text that reached the report without an escape hint can still carry an
+    # unpaired surrogate (a raw dex string), so every path is sanitised.
+    rendered = sanitise_utf8(rendered)
     return rendered if max_len is None else _truncate(rendered, max_len)
 
 

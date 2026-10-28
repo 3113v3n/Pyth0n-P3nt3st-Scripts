@@ -11,15 +11,19 @@ from pathlib import Path
 
 from handlers import FileHandler, ScreenHandler
 from utils.shared import Commands, Config, CustomDecorators
+from utils.shared.progress_bar import model_name_from, token_usage_snapshot
 from utils.shared.view_modes import VIEW_MODE_TASK
 
 from .api_key_checks import MobileApiKeyChecksMixin
+from .dast_adb import MobileAdbDastMixin
 from .dynamic_validation import MobileDynamicValidationMixin
+from .endpoint_helpers import build_endpoint_report, write_endpoint_report
 from .extraction import MobileExtractionMixin
 from .finding_pipeline_helpers import finalize_mobile_findings
 from .legacy_ops import MobileLegacyOpsMixin
 from .models import Finding
 from .nuclei import MobileNucleiMixin
+from .rea_binary_analysis import MobileReaBinaryAnalysisMixin, summarize_binary_analysis
 from .report_artifact_helpers import build_artifact_paths, write_taxonomy_report
 from .reporting import MobileReportingMixin
 from .scan_aggregation_helpers import aggregate_scan_results
@@ -38,6 +42,8 @@ class MobileCommands(
     MobileStaticScanMixin,
     MobileApiKeyChecksMixin,
     MobileDynamicValidationMixin,
+    MobileReaBinaryAnalysisMixin,
+    MobileAdbDastMixin,
     MobileReportingMixin,
     MobileNucleiMixin,
 ):
@@ -60,6 +66,13 @@ class MobileCommands(
         self.package_name_override = ""
         self.auth_flow_file = ""
         self.mitm_proxy_file = ""
+        # Binary analysis (REA) and device-backed DAST switches; the dynamic
+        # branch only runs them when the validation mode includes dynamic.
+        self.rea_binary_analysis = True
+        self.adb_dast = True
+        self.dast_install_package = False
+        self.dast_execute_frida = False
+        self.frida_evidence_only = False
 
         self._scan_stats: dict = {}
         self._nuclei_templates_synced = False
@@ -131,7 +144,8 @@ class MobileCommands(
             "total_scanned": processed,
             "total_hosts": total,
             "recent_items": [],
-            "token_usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            "token_usage": token_usage_snapshot(getattr(self, "ai", None)),
+            "model": model_name_from(getattr(self, "ai", None)),
             "progress_ratio": progress_ratio,
             "elapsed_seconds": elapsed,
             "finished": False,
@@ -247,9 +261,19 @@ class MobileCommands(
             summary_file = artifact_paths["summary"]
             taxonomy_file = artifact_paths["taxonomy"]
             dynamic_validation_file = artifact_paths["dynamic_validation"]
+            binary_analysis_file = artifact_paths["binary_analysis"]
+            adb_dast_file = artifact_paths["adb_dast"]
 
             sorted_urls = self._collapse_urls_to_common_bases(urls)
             sorted_ips = sorted(ips, key=lambda x: tuple(int(part) for part in x.split(".")))
+
+            # Classify the discovered endpoints before they are written: the
+            # classification is what lets the agent route a backend or cloud
+            # endpoint into the external module for live validation.
+            self._set_scan_status("Classifying discovered endpoints...")
+            endpoint_report = build_endpoint_report(sorted_urls)
+            endpoints_file = artifact_paths["endpoints"]
+            endpoint_count = write_endpoint_report(endpoints_file, endpoint_report)
 
             url_count = self._write_lines(urls_file, sorted_urls)
             ip_count = self._write_lines(ips_file, sorted_ips)
@@ -273,6 +297,36 @@ class MobileCommands(
                 application=os.path.basename(application),
             )
             taxonomy_tagged_count = write_taxonomy_report(taxonomy_file, taxonomy_report)
+
+            # Optional device/engine stages run from here. A stage that raises is
+            # recorded as a limitation and the assessment still reaches the
+            # summary and the artifacts it did manage to produce.
+            stage_limitations: list[str] = []
+
+            # REA binary analysis: inventory, native layout, secrets and the
+            # integrity-control/Frida output, all fused into one artifact.
+            self._set_scan_status("Running REA binary analysis on the shipped package...")
+            binary_analysis = self._run_optional_stage(
+                "REA binary analysis",
+                lambda: self.run_rea_binary_analysis(
+                    application=application,
+                    platform=platform,
+                    extraction_root=folder_name,
+                    output_dir=self.mobile_output_dir,
+                    artifact_basename=f"{self.file_name}_{platform}",
+                    static_control_categories=[finding.category for finding in control_findings],
+                    endpoints=sorted_urls,
+                    package_name=self.package_name_override,
+                    app_label=os.path.basename(application),
+                    include_universal_hooks=not self.frida_evidence_only,
+                    enabled=self.rea_binary_analysis,
+                ),
+                stage_limitations,
+            )
+            binary_analysis_summary = (
+                summarize_binary_analysis(binary_analysis) if binary_analysis else {}
+            )
+
             reports = build_reports_map(
                 urls_file=urls_file,
                 ips_file=ips_file,
@@ -294,6 +348,13 @@ class MobileCommands(
                 control_count=control_count,
                 taxonomy_tagged_count=taxonomy_tagged_count,
                 dynamic_validation_status="",
+                endpoints_file=endpoints_file,
+                endpoint_count=endpoint_count,
+                cloud_endpoint_count=int(endpoint_report.get("cloud_endpoint_count", 0) or 0),
+                binary_analysis=binary_analysis_summary,
+                binary_analysis_file=binary_analysis_file,
+                binary_report_file=artifact_paths["binary_report"],
+                frida_script_file=artifact_paths["frida_script"],
             )
 
             top_risks, top_controls = summarize_findings(combined_risk_findings, control_findings)
@@ -325,21 +386,28 @@ class MobileCommands(
                 taxonomy_profile=self.taxonomy_profile,
                 taxonomy_tagged_count=taxonomy_tagged_count,
                 reports=reports,
+                endpoint_intel=endpoint_report,
             )
+            summary["binary_analysis"] = binary_analysis_summary
 
             dynamic_validation = None
             if platform == "android" and self.validation_mode in {"dynamic", "both"}:
                 self._set_scan_status("Running dynamic validation against the connected device...")
-                dynamic_validation = self.run_dynamic_validation(
-                    application=application,
-                    device_target=self.device_target,
-                    package_name=self.package_name_override,
-                    urls_file=urls_file,
-                    taxonomy_file=taxonomy_file,
-                    auth_flow_file=self.auth_flow_file,
-                    mitm_proxy_file=self.mitm_proxy_file,
-                    output_path=dynamic_validation_file,
+                dynamic_validation = self._run_optional_stage(
+                    "Dynamic validation",
+                    lambda: self.run_dynamic_validation(
+                        application=application,
+                        device_target=self.device_target,
+                        package_name=self.package_name_override,
+                        urls_file=urls_file,
+                        taxonomy_file=taxonomy_file,
+                        auth_flow_file=self.auth_flow_file,
+                        mitm_proxy_file=self.mitm_proxy_file,
+                        output_path=dynamic_validation_file,
+                    ),
+                    stage_limitations,
                 )
+            if dynamic_validation:
                 summary["dynamic_validation"] = {
                     key: value
                     for key, value in dynamic_validation.items()
@@ -360,6 +428,48 @@ class MobileCommands(
                 if dynamic_validation.get("status") == "validated":
                     summary["reports"]["dynamic_validation"] = str(dynamic_validation_file)
 
+            adb_dast = None
+            if platform == "android" and self.validation_mode in {"dynamic", "both"} and self.adb_dast:
+                self._set_scan_status("Running DAST checks against the connected device over ADB...")
+                adb_dast = self._run_optional_stage(
+                    "ADB DAST",
+                    lambda: self.run_adb_dast(
+                        application=application,
+                        package_name=self.package_name_override,
+                        device_target=self.device_target,
+                        output_path=adb_dast_file,
+                        frida_script_path=artifact_paths["frida_script"],
+                        urls=sorted_urls,
+                        mitm_proxy_file=self.mitm_proxy_file,
+                        install_package=self.dast_install_package,
+                        execute_frida=self.dast_execute_frida,
+                    ),
+                    stage_limitations,
+                )
+            if adb_dast:
+                summary["adb_dast"] = {
+                    key: value
+                    for key, value in adb_dast.items()
+                    if key in {
+                        "status",
+                        "package_name",
+                        "device_target",
+                        "device",
+                        "device_posture",
+                        "checks",
+                        "frida",
+                        "finding_count",
+                        "secrets",
+                        "limitations",
+                        "report_path",
+                    }
+                }
+                if adb_dast.get("report_path"):
+                    summary["reports"]["adb_dast"] = str(adb_dast["report_path"])
+
+            if stage_limitations:
+                summary["limitations"] = list(stage_limitations)
+
             self._set_scan_status("Finalizing summary...")
             summary_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
@@ -378,6 +488,22 @@ class MobileCommands(
         finally:
             self.cleanup_runtime_artifacts(extracted_folder=folder_name, remove_templates=False)
             self._cleanup_processes()
+
+    def _run_optional_stage(self, stage: str, runner, limitations: list[str]):
+        """Run an optional device/engine stage without aborting the assessment.
+
+        The binary-analysis, dynamic-validation and DAST stages are best-effort:
+        a missing engine or a hung device command must degrade to a limitation
+        in the summary, not skip the summary (and the stage's own artifact)
+        entirely — which is exactly what a raised exception used to do.
+        """
+        try:
+            return runner()
+        except Exception as error:
+            message = f"{stage} stage did not complete: {type(error).__name__}: {error}"
+            limitations.append(message)
+            self.print_warning_message(f"{stage} stage did not complete", file_path=str(error))
+            return None
 
     def _cleanup_processes(self):
         try:
