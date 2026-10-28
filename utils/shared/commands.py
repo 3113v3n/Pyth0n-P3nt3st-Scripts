@@ -18,7 +18,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional, TextIO
+from typing import Callable, Optional, TextIO
 
 try:
     import psutil
@@ -38,6 +38,19 @@ _ANSI_ESCAPE_RE = re.compile(
     r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])'
 )
 _THREAD_LOCAL = threading.local()
+
+#: Return codes reported by Commands.execute_command_safe().
+COMMAND_TIMEOUT_RETURNCODE = 124
+COMMAND_SPAWN_FAILURE_RETURNCODE = 127
+
+
+def _stream_text(value: object) -> str:
+    """Render a captured stream (str, bytes or None) as text."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -328,12 +341,56 @@ class Commands:
         return result
 
     @staticmethod
+    def execute_command_safe(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+        """Run a command like execute_command() but never raise for a timeout.
+
+        Device- and engine-backed stages must degrade, not abort. A hung adb or
+        engine call previously propagated TimeoutExpired out of the mobile
+        pipeline, which skipped the scan summary and the stage artifact
+        altogether. Callers read the return code instead:
+
+            124 — the command exceeded its timeout budget
+            127 — the command could not be spawned (missing binary, OSError)
+
+        A non-list command still raises ValueError: that is a programming
+        error, not an environment condition.
+
+        Args:
+            cmd:    Command and arguments as a list.
+            kwargs: Forwarded to execute_command() / subprocess.run().
+
+        Returns:
+            CompletedProcess with stdout/stderr and the codes above.
+        """
+        try:
+            return Commands.execute_command(cmd, **kwargs)
+        except subprocess.TimeoutExpired as error:
+            budget = kwargs.get("timeout", getattr(error, "timeout", None))
+            label = f"{float(budget):g}s" if isinstance(budget, (int, float)) else "its budget"
+            return subprocess.CompletedProcess(
+                cmd,
+                COMMAND_TIMEOUT_RETURNCODE,
+                stdout=_stream_text(error.stdout),
+                stderr=f"command timed out after {label}",
+            )
+        except OSError as error:
+            return subprocess.CompletedProcess(
+                cmd,
+                COMMAND_SPAWN_FAILURE_RETURNCODE,
+                stdout="",
+                stderr=str(error),
+            )
+
+    @staticmethod
     def stream_command(
         cmd: list[str],
         *,
         output_file: str | Path | None = None,
         append: bool = False,
         prefix: str | None = None,
+        on_line: Callable[[str], None] | None = None,
+        timeout: float | None = None,
+        quiet: bool = False,
         **kwargs,
     ) -> subprocess.CompletedProcess:
         """Run a command and stream combined stdout/stderr while optionally saving it.
@@ -341,6 +398,14 @@ class Commands:
         Uses shell=False and list-form commands only. The returned
         CompletedProcess contains the streamed output in stdout so callers that
         previously inspected captured stdout can keep doing so.
+
+        ``on_line`` receives every line *as it arrives*, which is what lets a
+        caller report progress from a long-running child instead of waiting for
+        the process to exit. ``quiet`` suppresses both the terminal write and the
+        transcript note for callers that render the stream themselves — without
+        it, a machine-readable stream (JSON records, a scanner's raw output) would
+        be dumped verbatim. ``timeout`` kills the child and reports return code
+        124, matching ``execute_command_safe``.
         """
         if not isinstance(cmd, list):
             raise ValueError("stream_command() requires a list, not a string.")
@@ -363,35 +428,67 @@ class Commands:
             file_handle = Commands._open_secure_output_file(file_path, append=append)
 
         env = Commands._with_project_tmp_env(kwargs.pop("env", None))
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            shell=False,
-            text=True,
-            bufsize=1,
-            env=env,
-            **kwargs,
-        )
+        try:
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                shell=False,
+                text=True,
+                bufsize=1,
+                env=env,
+                **kwargs,
+            )
+        except FileNotFoundError:
+            if file_handle is not None:
+                file_handle.close()
+            return subprocess.CompletedProcess(cmd, 127, stdout="", stderr="executable not found")
+
+        expired = threading.Event()
+        watchdog: threading.Timer | None = None
+        if timeout and float(timeout) > 0:
+            def _expire() -> None:
+                expired.set()
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+
+            watchdog = threading.Timer(float(timeout), _expire)
+            watchdog.daemon = True
+            watchdog.start()
 
         captured: list[str] = []
         try:
             assert process.stdout is not None
             for line in process.stdout:
                 captured.append(line)
-                text = f"{prefix}{line}" if prefix else line
-                if _display_handler_suppressed():
-                    _note_screen_output(text.rstrip("\n"))
-                else:
-                    print(text, end="", flush=True)
+                if on_line is not None:
+                    try:
+                        on_line(line)
+                    except Exception:
+                        # A reporting callback must never abort the child.
+                        pass
+                if not quiet:
+                    text = f"{prefix}{line}" if prefix else line
+                    if _display_handler_suppressed():
+                        _note_screen_output(text.rstrip("\n"))
+                    else:
+                        print(text, end="", flush=True)
                 if file_handle is not None:
                     file_handle.write(Commands.strip_ansi(line))
                     file_handle.flush()
             returncode = process.wait()
         finally:
+            if watchdog is not None:
+                watchdog.cancel()
             if file_handle is not None:
                 file_handle.close()
 
+        if expired.is_set():
+            return subprocess.CompletedProcess(
+                cmd, 124, stdout="".join(captured), stderr=f"timed out after {timeout}s"
+            )
         return subprocess.CompletedProcess(cmd, returncode, stdout="".join(captured), stderr="")
 
     @staticmethod
