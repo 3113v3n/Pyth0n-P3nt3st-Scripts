@@ -203,5 +203,8 @@ def test_renderer_branches_only_on_the_resolved_mode():
 
     assert "progress_layout_for(snapshot)" in source
     assert '"view_mode", "scan"' not in source
-    # The network branch must be an explicit equality check, never a fallback.
-    assert "if view_mode != VIEW_MODE_NETWORK:" in source
+    # Both specialised layouts are explicit equality checks, so the generic task
+    # view stays the fallback and a module can never inherit the network layout.
+    assert "if view_mode == VIEW_MODE_AGENT:" in source
+    assert "if view_mode == VIEW_MODE_NETWORK:" in source
+    assert "if view_mode != VIEW_MODE_NETWORK:" not in source

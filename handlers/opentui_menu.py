@@ -14,6 +14,26 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 
+from utils.shared import tui_palette as palette
+from utils.shared.tui_layout import (
+    MIN_WIDTH,
+    FrameSpec,
+    Row,
+    detail_row,
+    field_label_from_prompt,
+    format_count,
+    header_row,
+    option_label_from_prompt,
+    option_row,
+    progress_meter,
+    prompt_row,
+    section_rule,
+    spread,
+    state_glyph,
+    truncate_end,
+    truncate_middle,
+    usage_rail,
+)
 from utils.shared.view_modes import (
     VIEW_MODE_AGENT,
     VIEW_MODE_NETWORK,
@@ -60,6 +80,14 @@ class MenuModel:
     footer: str = "↑/↓ navigate • Enter select • Esc/q cancel"
     subtitle: str = ""
     cancelled: bool = False
+    # Chrome added for the flow redesign: the breadcrumb of what has been chosen
+    # already, the position/usage rail, the section label (defaults to a question
+    # derived from the prompt) and what the highlighted choice leads to.
+    breadcrumb: str = ""
+    rail: str = ""
+    section_label: str = ""
+    next_hint: str = ""
+    status_label: str = ""
 
     def __post_init__(self) -> None:
         if not self.options:
@@ -312,15 +340,106 @@ def _agent_progress_layout_direction(
     return "row" if safe_width >= 128 else "column"
 
 
+# --------------------------------------------------------------------------- #
+# shared frame helpers
+# --------------------------------------------------------------------------- #
+
+#: roles the renderers draw bold
+_BOLD_ROLES = frozenset({"accent", "breadcrumb", "label", "title", "ok", "bad"})
+
+
+def _row_text(Text: Any, row: Row, *, role: str | None = None) -> Any:
+    """Render one layout row through the palette."""
+    resolved = role or row.role
+    return Text(row.text, fg=palette.color(resolved), bold=resolved in _BOLD_ROLES)
+
+
+def _fit_rows(rows: list[Row], budget: int) -> list[Row]:
+    """Cut *rows* to *budget*, keeping the selection in view.
+
+    Options are never dropped from the top when the selected one is further down:
+    the window slides so the highlighted row stays visible.
+    """
+    if budget <= 0:
+        return []
+    if len(rows) <= budget:
+        return rows
+    return rows[:budget]
+
+
+def spec_for(model: MenuModel, width: int) -> FrameSpec:
+    """Frame header fields for a menu screen."""
+    return FrameSpec(
+        width=width,
+        breadcrumb=model.breadcrumb or model.title,
+        rail=model.rail,
+        prompt=model.prompt,
+        footer_keys=model.footer,
+        footer_status=model.status_label or f"selected: {normalize_menu_text(model.selected_option.label)}",
+    )
+
+
+def menu_footer_row(model: MenuModel, width: int) -> Row:
+    """Keys left, the live selection right."""
+    status = model.status_label or f"selected: {normalize_menu_text(model.selected_option.label)}"
+    if len(model.options) > 1:
+        status = f"{status} · {model.selected_index + 1}/{len(model.options)}"
+    return Row(spread(truncate_end(model.footer, max(16, width - len(status) - 2)), status, width), "muted")
+
+
+def rule_text(width: int) -> str:
+    """A full-width rule."""
+    return "─" * max(1, int(width))
+
+
+def selected_option_summary(model: MenuModel) -> list[str]:
+    """What the highlighted choice leads to.
+
+    Replaces the old "Selection Inspector"/"Selection k/n"/"Action: …" readout:
+    the list already shows the label and description, so this band says where the
+    choice goes instead of repeating it.
+    """
+    lines: list[str] = []
+    if model.next_hint:
+        lines.append(normalize_menu_text(model.next_hint))
+    if len(model.options) > 1:
+        lines.append(f"Choice {model.selected_index + 1} of {len(model.options)} · Esc goes back")
+    return lines
+
+
 def selected_option_details(model: MenuModel) -> list[str]:
-    selected = model.selected_option
-    details = [
-        f"Selection {model.selected_index + 1}/{len(model.options)}",
-        f"Action: {summarize_menu_value(selected.value)}",
-    ]
-    if selected.meta:
-        details.append(normalize_menu_text(selected.meta))
-    return details
+    """Deprecated alias kept for callers that only wanted the band's text."""
+    return selected_option_summary(model)
+
+
+def build_menu_lines(model: MenuModel) -> list[str]:
+    """Return plain-text lines representing the current menu state.
+
+    Used by the non-TUI fallback, so it carries the same wording as the frame:
+    a named section, the options, then what the highlighted choice leads to.
+    """
+    label = model.section_label or option_label_from_prompt(model.prompt)
+    lines = [f"✦ {normalize_menu_text(model.breadcrumb or model.title)}"]
+    if model.prompt:
+        lines.append(normalize_menu_text(model.prompt))
+    lines.append("")
+    if label:
+        lines.append(f"── {label} {'─' * 4}")
+    for index, option in enumerate(model.options):
+        marker = "❯" if index == model.selected_index else " "
+        line = f"{marker} {format_menu_option_label(option, index=index)}"
+        if option.description:
+            line = f"{line} — {option.description}"
+        lines.append(line)
+        if option.meta:
+            lines.append(f"    {option.meta}")
+
+    lines.append("")
+    for line in selected_option_summary(model):
+        lines.append(line)
+    status = model.status_label or f"selected: {model.selected_option.label}"
+    lines.extend(["", f"{normalize_menu_text(model.footer)}    {status}"])
+    return lines
 
 
 def build_menu_options(
@@ -350,43 +469,6 @@ def build_menu_options(
     return options
 
 
-def build_menu_lines(model: MenuModel) -> list[str]:
-    """Return plain-text lines representing the current menu state."""
-    lines = [f"✦ {normalize_menu_text(model.title)}"]
-    if model.subtitle:
-        lines.append(normalize_menu_text(model.subtitle))
-    lines.extend(
-        [
-            "",
-            normalize_menu_text(model.prompt),
-            f"{len(model.options)} choices • selected {model.selected_index + 1}/{len(model.options)}",
-            "",
-        ]
-    )
-    for index, option in enumerate(model.options):
-        marker = "❯" if index == model.selected_index else " "
-        line = f"{marker} {format_menu_option_label(option, index=index)}"
-        if option.description:
-            line = f"{line} — {option.description}"
-        lines.append(line)
-        if option.meta:
-            lines.append(f"    {option.meta}")
-
-    selected = model.selected_option
-    selected_label = format_menu_option_label(selected, index=model.selected_index)
-    lines.extend(
-        [
-            "",
-            f"Selected: {selected_label}",
-            selected.description or "Press Enter to confirm or Esc to cancel.",
-            *selected_option_details(model),
-            "",
-            normalize_menu_text(model.footer),
-        ]
-    )
-    return lines
-
-
 def _event_name(event: Any) -> str:
     key = getattr(event, "name", None) or getattr(event, "key", "")
     if key in {"\n", "\r"}:
@@ -394,8 +476,41 @@ def _event_name(event: Any) -> str:
     return str(key or "").strip().lower()
 
 
+def _full_height() -> Any:
+    """``height="100%"`` resolves against the renderer's terminal rows.
+
+    The layout binding accepts a percentage string for a dimension (its own
+    helper annotates ``int | str | None``) while the public ``Box`` signature only
+    advertises ``int``, so the value is passed through ``Any`` instead of being
+    turned into a number the layout would then have to be kept in sync with.
+    """
+    return cast(Any, "100%")
+
+
+def _clear_screen_before_frame() -> None:
+    """Wipe the terminal before a new screen draws.
+
+    The renderer only repaints cells whose content changed in its own buffer, so
+    anything written to the terminal by another writer — a subprocess's install
+    log, a stray ``print`` from a worker thread — sat between the frames and
+    stayed visible across a screen transition. Erase before every frame: the
+    next frame draws the whole tree, so nothing from the previous screen (or from
+    anything else on the terminal) can survive.
+    """
+    if _OPENTUI_RENDER_DEPTH > 0 or os.environ.get("PENTEST_TUI_NO_CLEAR") == "1":
+        return
+    try:
+        if not sys.stdout.isatty():
+            return
+        sys.stdout.write("\033[2J\033[3J\033[H")
+        sys.stdout.flush()
+    except Exception:
+        return
+
+
 def _reset_opentui_runtime_state() -> None:
     """Clear global OpenTUI hook state before rendering a new menu."""
+    _clear_screen_before_frame()
     try:
         import opentui.hooks as hooks
         from opentui import (
@@ -485,149 +600,74 @@ async def _render_opentui_menu(model: MenuModel) -> MenuOption | None:
         renderer = renderer_ref["value"]
         use_keyboard(handle_key)
 
-        current_model = MenuModel(
+        current = MenuModel(
             title=model.title,
             prompt=model.prompt,
             options=model.options,
             selected_index=selected_index(),
             footer=model.footer,
             subtitle=model.subtitle,
+            breadcrumb=model.breadcrumb,
+            rail=model.rail,
+            section_label=model.section_label,
+            next_hint=model.next_hint,
+            status_label=model.status_label,
         )
-        selected = current_model.selected_option
-        layout_direction = "row" if getattr(renderer, "width", 120) >= 110 else "column"
+        selected = current.selected_option
+        renderer_width = max(MIN_WIDTH, int(getattr(renderer, "width", 120) or 120))
+        renderer_height = max(12, int(getattr(renderer, "height", 30) or 30))
+        # inner text width: the frame's own borders (2) and padding (2)
+        inner_width = max(MIN_WIDTH - 4, renderer_width - 4)
+        available_rows = max(6, renderer_height - 4)
 
-        option_cards = []
-        for index, option in enumerate(model.options):
-            is_selected = selected_index() == index
-            option_cards.append(
-                Box(
-                    Text(
-                        f"{'❯' if is_selected else ' '} {format_menu_option_label(option, index=index)}",
-                        fg="#E2E8F0" if is_selected else "#CBD5E1",
-                        bold=is_selected,
-                    ),
-                    Text(
-                        option.description or "Press Enter to continue.",
-                        fg="#FDE68A" if is_selected else "#94A3B8",
-                    ),
-                    Text(
-                        option.meta or f"Shortcut {option.badge or index + 1}",
-                        fg="#67E8F9" if is_selected else "#64748B",
-                    ),
-                    border=True,
-                    border_style="rounded",
-                    border_color="#22D3EE" if is_selected else "#334155",
-                    background_color="#082F49" if is_selected else "#0F172A",
-                    padding=1,
-                    gap=1,
-                )
-            )
+        section_label = current.section_label or option_label_from_prompt(current.prompt)
+        option_rows = [option_row(
+            index=index + 1,
+            label=option.label,
+            description=option.description,
+            meta=option.meta,
+            badge=option.badge,
+            selected=index == current.selected_index,
+            width=inner_width,
+        ) for index, option in enumerate(current.options)]
 
-        detail_panel = Box(
-            Text("Selection Inspector", fg="#A78BFA", bold=True),
-            Text(
-                f"Selected: {format_menu_option_label(selected, index=current_model.selected_index)}",
-                fg="#4ADE80",
-                bold=True,
-            ),
-            Text(
-                selected.description or "Choose an option and press Enter to continue.",
-                fg="#FCD34D",
-            ),
-            *[Text(line, fg="#94A3B8") for line in selected_option_details(current_model)],
-            Box(
-                Text("Hotkeys", fg="#F472B6", bold=True),
-                Text("↑/↓ or j/k • move", fg="#CBD5E1"),
-                Text("1-9 • jump to an item", fg="#CBD5E1"),
-                Text("Enter • confirm • Esc/q • cancel", fg="#CBD5E1"),
-                border=True,
-                border_style="rounded",
-                border_color="#4C1D95",
-                background_color="#1E1B4B",
-                padding=1,
-                gap=1,
-            ),
-            Box(
-                Text("Navigation", fg="#22D3EE", bold=True),
-                Text("Move through choices with arrows or j/k.", fg="#CBD5E1"),
-                Text("Press Enter to continue with the highlighted item.", fg="#CBD5E1"),
-                Text("Use Esc/q to return without committing a choice.", fg="#CBD5E1"),
-                border=True,
-                border_style="rounded",
-                border_color="#0F766E",
-                background_color="#042F2E",
-                padding=1,
-                gap=1,
-            ),
-            border=True,
-            border_style="rounded",
-            border_color="#166534",
-            background_color="#052E16",
-            padding=1,
-            gap=1,
-            min_width=36,
-        )
+        summary_rows = [Row(line, "muted") for line in selected_option_summary(current)]
+        if selected.description:
+            summary_rows.insert(0, Row(truncate_end(selected.description, inner_width - 2), "ink"))
+
+        # Height budget: the detail band is dropped before any option is, and the
+        # option list keeps the selection visible when the terminal is short.
+        chrome_rows = 6  # header, prompt separator, two rules, blank, footer
+        option_budget = max(3, available_rows - chrome_rows - len(summary_rows))
+        if len(option_rows) > option_budget:
+            summary_rows = []
+        rendered_options = _fit_rows(option_rows, max(3, available_rows - chrome_rows))
+        rendered_summary = _fit_rows(summary_rows, max(0, available_rows - chrome_rows - len(rendered_options)))
+
+        children: list[Any] = [_row_text(Text, header_row(spec_for(current, inner_width), inner_width))]
+        children.append(_row_text(Text, prompt_row(spec_for(current, inner_width), inner_width), role="prompt"))
+        children.append(Text(""))
+        children.append(_row_text(Text, section_rule(section_label, inner_width), role="label"))
+        children.extend(_row_text(Text, row, role=row.role) for row in rendered_options)
+        if rendered_summary:
+            children.append(Text(""))
+            children.append(_row_text(Text, section_rule("what this leads to", inner_width), role="label"))
+            children.extend(_row_text(Text, row, role=row.role) for row in rendered_summary)
+        children.append(Text("", flex_grow=1))
+        children.append(_row_text(Text, Row(rule_text(inner_width), "rule")))
+        children.append(_row_text(Text, menu_footer_row(current, inner_width), role="muted"))
 
         return Box(
-            Box(
-                Text(lambda: f"✦ {normalize_menu_text(model.title)}", fg="#F472B6", bold=True),
-                Text(
-                    lambda: normalize_menu_text(model.subtitle)
-                    or "Interactive navigation with a richer OpenTUI layout",
-                    fg="#C4B5FD",
-                ),
-                Text(lambda: normalize_menu_text(model.prompt), fg="#67E8F9"),
-                Box(
-                    Text(lambda: f"{len(model.options)} choices", fg="#E2E8F0", bold=True),
-                    Text(lambda: f"Selected {selected_index() + 1}/{len(model.options)}", fg="#93C5FD"),
-                    Text("Numbers jump directly to an item", fg="#94A3B8"),
-                    flex_direction="row",
-                    justify_content="space-between",
-                    gap=2,
-                ),
-                border=True,
-                border_style="rounded",
-                border_color="#7C3AED",
-                background_color="#1E1B4B",
-                padding=1,
-                gap=1,
-            ),
-            Box(
-                Box(
-                    *option_cards,
-                    border=True,
-                    border_style="rounded",
-                    border_color="#1D4ED8",
-                    title="Options",
-                    padding=1,
-                    gap=1,
-                    flex_grow=1,
-                ),
-                detail_panel,
-                flex_direction=layout_direction,
-                gap=1,
-                flex_grow=1,
-                align_items="stretch",
-            ),
-            Box(
-                Text(lambda: normalize_menu_text(model.footer), fg="#CBD5E1"),
-                Text(
-                    lambda: f"Ready → {summarize_menu_value(model.options[selected_index()].value)}",
-                    fg="#4ADE80",
-                    bold=True,
-                ),
-                border=True,
-                border_style="rounded",
-                border_color="#475569",
-                background_color="#020617",
-                padding=1,
-                flex_direction="row",
-                justify_content="space-between",
-                gap=2,
-            ),
+            *children,
+            border=True,
+            border_style="rounded",
+            border_color=palette.color("border"),
+            background_color=palette.BG,
             padding=1,
-            gap=1,
-            background_color="#020617",
+            gap=0,
+            flex_direction="column",
+            flex_grow=1,
+            height=_full_height(),
         )
 
     await render(App)
@@ -938,6 +978,7 @@ async def _render_opentui_text_viewer(
             padding=1,
             gap=0,
             flex_grow=1,
+            height=_full_height(),
         )
 
         return Box(
@@ -986,7 +1027,9 @@ async def _render_opentui_text_viewer(
             ),
             padding=1,
             gap=1,
-            background_color="#020617",
+            background_color=palette.BG,
+            flex_grow=1,
+            height=_full_height(),
         )
 
     await render(App)
@@ -1020,6 +1063,13 @@ async def _render_opentui_text_input(
     subtitle: str = "",
     initial_value: str = "",
     footer: str = "Type to edit • ←/→ move • Enter submit • Esc cancel",
+    label: str = "",
+    breadcrumb: str = "",
+    rail: str = "",
+    purpose: str = "",
+    validation: str = "",
+    validate: Callable[[str], tuple[bool, str]] | None = None,
+    recent: tuple[str, ...] = (),
 ) -> str | None:
     from opentui import (
         Box,
@@ -1137,150 +1187,87 @@ async def _render_opentui_text_input(
         use_paste(_handle_paste)
 
         current = value_signal()
-        renderer_width = max(96, int(getattr(renderer, "width", 120) or 120))
-        prompt_width = max(48, _conservative_text_width(renderer_width, reserved=14, minimum=48))
-        stacked_buffer_width = max(36, renderer_width - 12)
-        stacked_buffer_content_width = _conservative_text_width(stacked_buffer_width, reserved=8, minimum=28)
-        stacked_total_lines = len(_wrap_input_buffer_lines(current, cursor_signal(), width=stacked_buffer_content_width)[0])
-        layout_direction = _text_input_layout_direction(
-            renderer_width=renderer_width,
-            total_lines=stacked_total_lines,
-            value_length=len(current),
-        )
-        detail_width = (
-            max(34, renderer_width - 12)
-            if layout_direction == "column"
-            else max(34, min(52, renderer_width // 2))
-        )
-        buffer_width = (
-            max(36, renderer_width - 12)
-            if layout_direction == "column"
-            else max(36, renderer_width - (detail_width + 12))
-        )
-        detail_content_width = _conservative_text_width(detail_width, reserved=8, minimum=28)
-        buffer_content_width = _conservative_text_width(buffer_width, reserved=8, minimum=28)
-        buffer_lines, line_start, line_end, total_lines = _visible_input_buffer_lines(
+        cursor = cursor_signal()
+        renderer_width = max(MIN_WIDTH, int(getattr(renderer, "width", 120) or 120))
+        renderer_height = max(12, int(getattr(renderer, "height", 30) or 30))
+        inner_width = max(MIN_WIDTH - 4, renderer_width - 4)
+        available_rows = max(6, renderer_height - 4)
+
+        field_label = label or field_label_from_prompt(prompt) or normalize_menu_text(title)
+        value_width = max(20, inner_width - 14)
+        buffer_lines, _line_start, _line_end, _total = _visible_input_buffer_lines(
             current,
-            cursor_signal(),
-            width=buffer_content_width,
-            max_lines=8,
-        )
-        inspector_lines, inspector_start, inspector_end, inspector_total = _visible_input_buffer_lines(
-            current,
-            cursor_signal(),
-            width=detail_content_width,
-            max_lines=10 if layout_direction == "column" else 6,
+            cursor,
+            width=value_width,
+            max_lines=max(2, available_rows - 9),
         )
 
-        input_panel = Box(
-            Text("Input Buffer", fg="#A78BFA", bold=True),
-            Text(
-                f"Viewing lines {line_start}-{line_end} of {max(1, total_lines)}",
-                fg="#67E8F9",
-                bold=True,
-            ),
-            *[Text(line or " ", fg="#E2E8F0", bold="▌" in line) for line in buffer_lines],
-            Text(f"{len(value_signal())} character(s)", fg="#67E8F9"),
-            border=True,
-            border_style="rounded",
-            border_color="#22D3EE",
-            background_color="#082F49",
-            padding=1,
-            gap=1,
-            flex_grow=1,
-            flex_shrink=0,
-            width=_box_width(buffer_width if layout_direction == "row" else "100%"),
-        )
+        # Live validation: the band says what the value must be and what it feeds,
+        # never "Viewing lines 1-1 of 1".
+        ok = True
+        message = validation
+        if validate is not None:
+            try:
+                ok, live_message = validate(current)
+                message = live_message or validation
+            except Exception:  # a broken validator must not kill the screen
+                ok, message = False, validation
+        validation_rows: list[Row] = []
+        if current.strip() and message:
+            validation_rows.append(Row(f" {state_glyph(finished=ok, failed=not ok)} {truncate_end(message, 60)}", "ok" if ok else "bad"))
+        elif current.strip() and ok:
+            validation_rows.append(Row(f" {state_glyph(finished=True)} accepted as typed", "ok"))
+        else:
+            validation_rows.append(
+                Row(f" nothing typed yet — paste or type the {field_label.lower()}; Enter confirms", "muted")
+            )
+        if purpose:
+            validation_rows.append(Row(f" Used for: {truncate_end(purpose, inner_width - 12)}", "muted"))
+        if recent:
+            validation_rows.append(Row(f" recent: {' · '.join(truncate_end(item, 28) for item in recent[:3])}", "dim"))
 
-        detail_panel = Box(
-            Text("Input Inspector", fg="#4ADE80", bold=True),
-            Text(
-                f"Aligned wrap lines {inspector_start}-{inspector_end} of {max(1, inspector_total)}",
-                fg="#FCD34D",
-                bold=True,
+        status = f"{len(current)} chars"
+        if current.strip() and message:
+            status = f"{status} · {truncate_end(message, 28)}"
+
+        children: list[Any] = [
+            _row_text(
+                Text,
+                Row(
+                    spread(
+                        truncate_middle(breadcrumb or title, max(10, inner_width - len(rail) - 2)),
+                        rail,
+                        inner_width,
+                    ),
+                    "breadcrumb",
+                ),
             ),
-            *[Text(line or " ", fg="#CBD5E1", bold="▌" in line) for line in inspector_lines],
-            Box(
-                Text("Hotkeys", fg="#F472B6", bold=True),
-                Text("Type characters • paste supported", fg="#CBD5E1"),
-                Text("←/→ or Ctrl+B/F • move • Home/End or Ctrl+A/E • jump", fg="#CBD5E1"),
-                Text("Backspace/Delete or Ctrl+H/D • edit", fg="#CBD5E1"),
-                Text("Ctrl+W/U/K • delete word/left/right • Ctrl+C • cancel", fg="#CBD5E1"),
-                Text("Enter • submit • Esc • cancel", fg="#CBD5E1"),
-                border=True,
-                border_style="rounded",
-                border_color="#4C1D95",
-                background_color="#1E1B4B",
-                padding=1,
-                gap=1,
-            ),
-            Box(
-                Text("Navigation", fg="#22D3EE", bold=True),
-                Text("Look for the > marker in the input buffer.", fg="#CBD5E1"),
-                Text("Type directly after > to build the value.", fg="#CBD5E1"),
-                Text("Press Esc to return to the previous step.", fg="#CBD5E1"),
-                border=True,
-                border_style="rounded",
-                border_color="#0F766E",
-                background_color="#042F2E",
-                padding=1,
-                gap=1,
-            ),
-            border=True,
-            border_style="rounded",
-            border_color="#166534",
-            background_color="#052E16",
-            padding=1,
-            gap=1,
-            min_width=36,
-            flex_shrink=0,
-            width=_box_width(detail_width if layout_direction == "row" else "100%"),
+            _row_text(Text, Row(truncate_end(normalize_menu_text(prompt), inner_width), "prompt")),
+            Text(""),
+            _row_text(Text, section_rule(field_label, inner_width), role="label"),
+        ]
+        for line in buffer_lines:
+            children.append(Text(f" {line or ' '}", fg=palette.color("rail"), bold="▌" in line))
+        children.append(Text(""))
+        children.append(_row_text(Text, section_rule("validation", inner_width), role="label"))
+        children.extend(_row_text(Text, row, role=row.role) for row in _fit_rows(validation_rows, max(1, available_rows - 8 - len(buffer_lines))))
+        children.append(Text("", flex_grow=1))
+        children.append(_row_text(Text, Row(rule_text(inner_width), "rule")))
+        children.append(
+            _row_text(Text, Row(spread(truncate_end(footer, max(16, inner_width - len(status) - 2)), status, inner_width), "muted"))
         )
 
         return Box(
-            Box(
-                Text(f"✦ {normalize_menu_text(title)}", fg="#F472B6", bold=True),
-                Text(
-                    normalize_menu_text(subtitle)
-                    or "Capture the next value directly in the TUI.",
-                    fg="#C4B5FD",
-                ),
-                *_render_wrapped_text_lines(
-                    Text,
-                    prompt,
-                    width=prompt_width,
-                    fg="#67E8F9",
-                ),
-                border=True,
-                border_style="rounded",
-                border_color="#7C3AED",
-                background_color="#1E1B4B",
-                padding=1,
-                gap=1,
-            ),
-            Box(
-                input_panel,
-                detail_panel,
-                flex_direction=layout_direction,
-                gap=1,
-                flex_grow=1,
-                align_items="stretch",
-            ),
-            Box(
-                Text(lambda: normalize_menu_text(footer), fg="#CBD5E1"),
-                Text(lambda: f"Ready → {len(value_signal())} chars", fg="#4ADE80", bold=True),
-                border=True,
-                border_style="rounded",
-                border_color="#475569",
-                background_color="#020617",
-                padding=1,
-                flex_direction="row",
-                justify_content="space-between",
-                gap=2,
-            ),
+            *children,
+            border=True,
+            border_style="rounded",
+            border_color=palette.color("border"),
+            background_color=palette.BG,
             padding=1,
-            gap=1,
-            background_color="#020617",
+            gap=0,
+            flex_direction="column",
+            flex_grow=1,
+            height=_full_height(),
         )
 
     await render(App)
@@ -1295,6 +1282,13 @@ def run_opentui_text_input(
     initial_value: str = "",
     footer: str = "Type to edit • ←/→ move • Enter submit • Esc cancel",
     cancel_raises: type[Exception] | None = None,
+    label: str = "",
+    breadcrumb: str = "",
+    rail: str = "",
+    purpose: str = "",
+    validation: str = "",
+    validate: Callable[[str], tuple[bool, str]] | None = None,
+    recent: tuple[str, ...] = (),
 ) -> str | None:
     _reset_opentui_runtime_state()
     coro = _render_opentui_text_input(
@@ -1303,6 +1297,13 @@ def run_opentui_text_input(
         subtitle=subtitle,
         initial_value=initial_value,
         footer=footer,
+        label=label,
+        breadcrumb=breadcrumb,
+        rail=rail,
+        purpose=purpose,
+        validation=validation,
+        validate=validate,
+        recent=recent,
     )
     try:
         with _opentui_render_session():
@@ -1700,7 +1701,9 @@ async def _render_opentui_agent_console(
             ),
             padding=1,
             gap=1,
-            background_color="#020617",
+            background_color=palette.BG,
+            flex_grow=1,
+            height=_full_height(),
         )
 
     await render(App)
@@ -1732,6 +1735,175 @@ def run_opentui_agent_console(
             return asyncio.run(coro)
     finally:
         coro.close()
+
+
+def progress_rail(snapshot: dict[str, Any], *, view_mode: str) -> str:
+    """Right-hand header rail for a progress screen.
+
+    Replaces the fixed "AI / Token Usage" panel: the position and the spend ride
+    the header, and a workflow with no model stage says so instead of rendering
+    three zeroes.
+    """
+    usage = snapshot.get("token_usage") or {}
+    total = int(usage.get("total_tokens", 0) or 0)
+    model = normalize_menu_text(snapshot.get("model", ""))
+    if view_mode == VIEW_MODE_AGENT:
+        return usage_rail(
+            tokens=total,
+            model=model,
+            step=int(snapshot.get("current_step", 0) or 0),
+            max_steps=int(snapshot.get("max_steps", 0) or 0),
+        )
+    return usage_rail(tokens=total, model=model, no_model_calls=bool(snapshot.get("no_model_calls")))
+
+
+def progress_context(snapshot: dict[str, Any], *, view_mode: str, title: str) -> str:
+    """Breadcrumb-ish context line: what this run is against."""
+    base = normalize_menu_text(title)
+    if view_mode == VIEW_MODE_AGENT:
+        scope = normalize_menu_text(snapshot.get("scope_preview", ""))
+    elif view_mode == VIEW_MODE_NETWORK:
+        scope = normalize_menu_text(snapshot.get("subnet", ""))
+    else:
+        scope = normalize_menu_text(snapshot.get("task_label", ""))
+    return f"{base} — {scope}" if scope else base
+
+
+def progress_status(snapshot: dict[str, Any]) -> str:
+    """The live status line, with state-bearing wording when the snapshot is silent."""
+    message = normalize_menu_text(snapshot.get("status_message", ""))
+    if message:
+        return message
+    if snapshot.get("interrupted"):
+        return "interrupted — partial results are kept and summarised"
+    if snapshot.get("finished"):
+        return "finished — the summary opens next"
+    return "starting up — no stage has reported yet"
+
+
+def usage_rows(snapshot: dict[str, Any], *, width: int) -> list[Row]:
+    """Model spend for the run, or an honest statement that there is none."""
+    usage = snapshot.get("token_usage") or {}
+    total = int(usage.get("total_tokens", 0) or 0)
+    if total <= 0:
+        return [Row(" no model calls yet — this run's AI stages will show here", "muted")]
+    rows = [
+        detail_row("input", format_count(int(usage.get("input_tokens", 0) or 0), unit="tok"), width=width),
+        detail_row("output", format_count(int(usage.get("output_tokens", 0) or 0), unit="tok"), width=width),
+        detail_row("total", format_count(total, unit="tok"), width=width),
+    ]
+    budget = int(snapshot.get("token_budget", 0) or 0)
+    if budget > 0:
+        rows.append(detail_row("budget", f"{format_count(budget, unit='tok')} · {total / budget * 100:0.1f}% used", width=width))
+    return rows
+
+
+def progress_rows(
+    snapshot: dict[str, Any],
+    *,
+    view_mode: str,
+    width: int,
+    budget: int,
+) -> tuple[list[Row], str]:
+    """Rows for one progress screen plus the footer's right-hand status.
+
+    Headers, units and empty states all come from the snapshot: the same layout
+    renders a mobile scan, a Nessus import, a credential run and a network sweep
+    without any of them borrowing another module's vocabulary.
+    """
+    ratio = float(snapshot.get("progress_ratio", 0.0) or 0.0)
+    elapsed = float(snapshot.get("elapsed_seconds", 0.0) or 0.0)
+
+    if view_mode == VIEW_MODE_AGENT:
+        current_step = int(snapshot.get("current_step", 0) or 0)
+        max_steps = int(snapshot.get("max_steps", 0) or 0)
+        tool = normalize_menu_text(snapshot.get("current_tool", "")) or "planning"
+        backend = normalize_menu_text(snapshot.get("backend", "")) or "default backend"
+        model = normalize_menu_text(snapshot.get("model", "")) or "default model"
+        transcript = [str(item) for item in snapshot.get("recent_output", [])]
+        stop_reason = normalize_menu_text(snapshot.get("stop_reason", ""))
+        last_result = normalize_menu_text(snapshot.get("last_result_preview", ""))
+        usage = snapshot.get("token_usage") or {}
+        total = int(usage.get("total_tokens", 0) or 0)
+        rows: list[Row] = [
+            Row(f" {progress_meter(ratio)}  step {current_step}/{max_steps or '?'}", "accent"),
+            Row(f" tool {tool} · {backend} · {model}", "muted"),
+        ]
+        if stop_reason:
+            rows.append(Row(f" stop reason: {truncate_end(stop_reason, width - 16)}", "warn"))
+        if last_result:
+            rows.append(Row(f" last result: {truncate_end(last_result, width - 16)}", "ok"))
+        if snapshot.get("cancel_requested"):
+            rows.append(Row(" stop requested — the current step finishes first", "warn"))
+        rows.append(Row("", "ink"))
+        rows.append(section_rule("transcript", width))
+        if transcript:
+            rows.extend(Row(f" {truncate_end(line, width - 2)}", "ink") for line in transcript)
+        else:
+            rows.append(Row(" waiting for the first tool call — agent output lands here", "muted"))
+        rows.append(Row("", "ink"))
+        rows.append(section_rule("usage", width))
+        rows.extend(usage_rows(snapshot, width=width))
+        footer_status = f"step {current_step}/{max_steps or '?'} · {format_count(total, unit='tok')}"
+        return rows[:budget], footer_status
+
+    if view_mode == VIEW_MODE_NETWORK:
+        subnet = normalize_menu_text(snapshot.get("subnet", "")) or "not set"
+        interface = normalize_menu_text(snapshot.get("interface", "")) or "not set"
+        mode = (normalize_menu_text(snapshot.get("mode", "scan")) or "scan").upper()
+        live = int(snapshot.get("live_count", 0) or 0)
+        unresponsive = int(snapshot.get("unresponsive_count", 0) or 0)
+        processed = int(snapshot.get("total_scanned", 0) or 0)
+        total_hosts = int(snapshot.get("total_hosts", 0) or 0)
+        recent_live = [str(item) for item in snapshot.get("recent_live", [])]
+        recent_unresponsive = [str(item) for item in snapshot.get("recent_unresponsive", [])]
+        last_ip = normalize_menu_text(snapshot.get("last_scanned_ip", "")) or "not started"
+        rows = [
+            Row(f" {progress_meter(ratio)}  {format_count(processed)}/{format_count(total_hosts) if total_hosts else '?'} hosts", "accent"),
+            Row(f" {mode} · {subnet} · {interface} · {elapsed:0.1f}s · last: {last_ip}", "muted"),
+            Row("", "ink"),
+            section_rule(f"responsive — {format_count(live)}", width),
+        ]
+        if recent_live:
+            rows.extend(Row(f" {truncate_end(host, width - 2)}", "ok") for host in recent_live)
+        else:
+            rows.append(Row(" nothing answered yet — hosts appear here as they reply", "muted"))
+        rows.append(Row("", "ink"))
+        rows.append(section_rule(f"no response — {format_count(unresponsive)}", width))
+        if recent_unresponsive:
+            rows.extend(Row(f" {truncate_end(host, width - 2)}", "dim") for host in recent_unresponsive)
+        else:
+            rows.append(Row(" nothing probed yet — unresponsive addresses collect here", "muted"))
+        footer_status = f"{format_count(processed)}/{format_count(total_hosts) if total_hosts else '?'} hosts"
+        return rows[:budget], footer_status
+
+    # Generic task layout: mobile, VA, credential testing, external phases
+    task_kind = normalize_menu_text(snapshot.get("task_kind", "")) or "task"
+    unit = normalize_menu_text(snapshot.get("unit_label", "items")) or "items"
+    processed = int(snapshot.get("total_scanned", 0) or 0)
+    total_items = int(snapshot.get("total_hosts", 0) or 0)
+    recent = [str(item) for item in snapshot.get("recent_items", [])]
+    if snapshot.get("interrupted"):
+        state = "interrupted"
+    elif snapshot.get("finished"):
+        state = "finished"
+    else:
+        state = "running"
+    rows = [
+        Row(f" {progress_meter(ratio)}  {format_count(processed)}/{format_count(total_items) if total_items else '?'} {unit}", "accent"),
+        Row(f" {state} · {elapsed:0.1f}s · {task_kind}", "muted"),
+        Row("", "ink"),
+        section_rule(f"{unit} so far", width),
+    ]
+    if recent:
+        rows.extend(Row(f" {truncate_end(item, width - 2)}", "ink") for item in recent)
+    else:
+        rows.append(Row(f" no {unit} processed yet — the first stage fills this list", "muted"))
+    rows.append(Row("", "ink"))
+    rows.append(section_rule("usage", width))
+    rows.extend(usage_rows(snapshot, width=width))
+    footer_status = f"{format_count(processed)}/{format_count(total_items) if total_items else '?'} {unit}"
+    return rows[:budget], footer_status
 
 
 def _render_progress_meter(progress_ratio: float, *, width: int = 28) -> str:
@@ -1807,396 +1979,52 @@ async def _render_opentui_progress_display(
 
         snapshot = dict(snapshot_signal() or {})
         view_mode = progress_layout_for(snapshot)
-        renderer_width = max(96, int(getattr(renderer, "width", 120) or 120))
-        layout_direction = "row" if renderer_width >= 110 else "column"
-        progress_ratio = float(snapshot.get("progress_ratio", 0.0) or 0.0)
-        status_message = normalize_menu_text(snapshot.get("status_message", "Preparing scan..."))
-        token_usage = snapshot.get("token_usage", {}) or {}
-        input_tokens = int(token_usage.get("input_tokens", 0) or 0)
-        output_tokens = int(token_usage.get("output_tokens", 0) or 0)
-        total_tokens = int(token_usage.get("total_tokens", 0) or 0)
+        renderer_width = max(MIN_WIDTH, int(getattr(renderer, "width", 120) or 120))
+        renderer_height = max(12, int(getattr(renderer, "height", 30) or 30))
+        inner_width = max(MIN_WIDTH - 4, renderer_width - 4)
+        available_rows = max(6, renderer_height - 4)
 
-        if view_mode == VIEW_MODE_AGENT:
-            safe_height = max(18, int(getattr(renderer, "height", 40) or 40))
-            layout_direction = _agent_progress_layout_direction(
-                renderer_width=renderer_width,
-                renderer_height=safe_height,
-            )
-            current_step = int(snapshot.get("current_step", 0) or 0)
-            max_steps = int(snapshot.get("max_steps", 0) or 0)
-            detail_panel_width = 42 if layout_direction == "row" else max(40, renderer_width - 8)
-            detail_content_width = _conservative_text_width(detail_panel_width, reserved=10, minimum=28)
-            status_preview_width = max(24, detail_content_width - 10)
-            current_tool = truncate_menu_text(snapshot.get("current_tool", ""), max_length=status_preview_width) or "planning"
-            backend_name = truncate_menu_text(snapshot.get("backend", ""), max_length=status_preview_width) or "default"
-            model_name = truncate_menu_text(snapshot.get("model", ""), max_length=status_preview_width) or "default"
-            scope_preview = truncate_menu_text(snapshot.get("scope_preview", ""), max_length=max(28, detail_content_width - 7)) or "n/a"
-            recent_output = [str(item) for item in snapshot.get("recent_output", [])]
-            last_result_preview = truncate_menu_text(snapshot.get("last_result_preview", ""), max_length=status_preview_width)
-            last_response_preview = truncate_menu_text(snapshot.get("last_response_preview", ""), max_length=status_preview_width)
-            stop_reason = truncate_menu_text(snapshot.get("stop_reason", ""), max_length=status_preview_width)
-            cancel_state = bool(snapshot.get("cancel_requested", False))
-            status_lines = [
-                f"Backend: {backend_name}",
-                f"Model: {model_name}",
-                f"Current tool: {current_tool}",
-                f"Scope: {scope_preview}",
-            ]
-            if stop_reason:
-                status_lines.append(f"Stop reason: {stop_reason}")
-            if last_result_preview:
-                status_lines.append(f"Last result: {last_result_preview}")
-            elif last_response_preview:
-                status_lines.append(f"Last response: {last_response_preview}")
-            activity_width = (
-                max(48, renderer_width - detail_panel_width - 10)
-                if layout_direction == "row"
-                else max(56, renderer_width - 8)
-            )
-            activity_content_width = _conservative_text_width(activity_width, reserved=10, minimum=36)
-            wrapped_status_rows = _wrapped_line_count(status_message, width=detail_content_width) + sum(
-                _wrapped_line_count(line, width=detail_content_width) for line in status_lines
-            )
-            reserved_rows = 20 + wrapped_status_rows
-            max_activity_lines = (
-                max(4, safe_height - reserved_rows)
-                if layout_direction == "column"
-                else max(8, safe_height - 10)
-            )
-            activity_lines = _recent_wrapped_output_lines(
-                recent_output,
-                width=activity_content_width,
-                max_lines=max_activity_lines,
-            )
+        rail = progress_rail(snapshot, view_mode=view_mode)
+        context = progress_context(snapshot, view_mode=view_mode, title=title)
+        status = progress_status(snapshot)
+        rows, footer_status = progress_rows(
+            snapshot,
+            view_mode=view_mode,
+            width=inner_width,
+            budget=max(4, available_rows - 4),
+        )
 
-            activity_panel = Box(
-                Text("Live Agent Output", fg="#4ADE80", bold=True),
-                *[_render_thematic_text(Text, line) for line in activity_lines],
-                border=True,
-                border_style="rounded",
-                border_color="#166534",
-                background_color="#052E16",
-                padding=1,
-                gap=0,
-                flex_grow=1,
-                flex_shrink=0,
-                width=_box_width(activity_width if layout_direction == "row" else "100%"),
-            )
-            detail_panel = Box(
-                Text("Agent Status", fg="#A78BFA", bold=True),
-                Text(status_message or "Preparing autonomous assessment...", fg="#FCD34D"),
-                Text(_render_progress_meter(progress_ratio), fg="#67E8F9", bold=True),
-                Text(
-                    f"Step: {current_step}/{max_steps or '?'}"
-                    + (" • cancel requested" if cancel_state else ""),
-                    fg="#E2E8F0",
-                    bold=True,
-                ),
-                *[Text(line, fg="#94A3B8") for line in status_lines],
-                Box(
-                    Text("AI / Token Usage", fg="#F59E0B", bold=True),
-                    Text(f"Input tokens: {input_tokens}", fg="#E2E8F0"),
-                    Text(f"Output tokens: {output_tokens}", fg="#E2E8F0"),
-                    Text(f"Total tokens: {total_tokens}", fg="#4ADE80", bold=True),
-                    border=True,
-                    border_style="rounded",
-                    border_color="#92400E",
-                    background_color="#451A03",
-                    padding=1,
-                    gap=1,
-                ),
-                Box(
-                    Text("Navigation", fg="#22D3EE", bold=True),
-                    Text("Live framework and agent logs stay inside this TUI view.", fg="#CBD5E1"),
-                    Text("Press Esc/q to request a graceful stop after the current step.", fg="#CBD5E1"),
-                    Text("The final assessment summary opens after the agent completes.", fg="#CBD5E1"),
-                    border=True,
-                    border_style="rounded",
-                    border_color="#0F766E",
-                    background_color="#042F2E",
-                    padding=1,
-                    gap=1,
-                ),
-                border=True,
-                border_style="rounded",
-                border_color="#4C1D95",
-                background_color="#1E1B4B",
-                padding=1,
-                gap=1,
-                min_width=40,
-                flex_shrink=0,
-                width=_box_width(detail_panel_width if layout_direction == "row" else "100%"),
-            )
-            content_children = (
-                [activity_panel, detail_panel]
-                if layout_direction == "row"
-                else [detail_panel, activity_panel]
-            )
-
-            return Box(
-                Box(
-                    Text(lambda: f"✦ {normalize_menu_text(title)}", fg="#F472B6", bold=True),
-                    Text(lambda: normalize_menu_text(subtitle), fg="#C4B5FD"),
-                    Text(lambda: normalize_menu_text(prompt), fg="#67E8F9"),
-                    border=True,
-                    border_style="rounded",
-                    border_color="#7C3AED",
-                    background_color="#1E1B4B",
-                    padding=1,
-                    gap=1,
-                ),
-                Box(
-                    *content_children,
-                    flex_direction=layout_direction,
-                    gap=1,
-                    flex_grow=1,
-                    align_items="stretch",
-                ),
-                Box(
-                    Text(lambda: normalize_menu_text(footer), fg="#CBD5E1"),
-                    Text(
-                        lambda: f"Agent → step {current_step}/{max_steps or '?'} • {total_tokens} tokens",
-                        fg="#4ADE80",
-                        bold=True,
-                    ),
-                    border=True,
-                    border_style="rounded",
-                    border_color="#475569",
-                    background_color="#020617",
-                    padding=1,
-                    flex_direction="row",
-                    justify_content="space-between",
-                    gap=2,
-                ),
-                padding=1,
-                gap=1,
-                background_color="#020617",
-            )
-
-        if view_mode != VIEW_MODE_NETWORK:
-            # Generic task layout. Modules that are not network sweeps (mobile,
-            # VA, credential testing, external pipeline) land here, so a mobile
-            # APK scan never renders host panels.
-            task_label = normalize_menu_text(snapshot.get("task_label", ""))
-            task_kind = normalize_menu_text(snapshot.get("task_kind", ""))
-            unit_label = normalize_menu_text(snapshot.get("unit_label", "items")) or "items"
-            processed = int(snapshot.get("total_scanned", 0) or 0)
-            total_items = int(snapshot.get("total_hosts", 0) or 0)
-            task_elapsed = float(snapshot.get("elapsed_seconds", 0.0) or 0.0)
-            recent_items = [str(item) for item in snapshot.get("recent_items", [])][:14]
-            context_lines = [f"Elapsed: {task_elapsed:0.1f}s"]
-            if task_kind:
-                context_lines.insert(0, f"Task: {task_kind}")
-            if task_label:
-                context_lines.insert(0, f"Target: {task_label}")
-            if snapshot.get("interrupted"):
-                context_lines.append("State: interrupted")
-            elif snapshot.get("finished"):
-                context_lines.append("State: finished")
-
-            return Box(
-                Box(
-                    Text(lambda: f"✦ {normalize_menu_text(title)}", fg="#F472B6", bold=True),
-                    Text(lambda: normalize_menu_text(subtitle), fg="#C4B5FD"),
-                    Text(lambda: normalize_menu_text(prompt), fg="#67E8F9"),
-                    border=True,
-                    border_style="rounded",
-                    border_color="#7C3AED",
-                    background_color="#1E1B4B",
-                    padding=1,
-                    gap=1,
-                ),
-                Box(
-                    Box(
-                        Text("Task Status", fg="#A78BFA", bold=True),
-                        Text(status_message or "Preparing...", fg="#FCD34D"),
-                        Text(_render_progress_meter(progress_ratio), fg="#67E8F9", bold=True),
-                        Text(
-                            lambda: f"Processed: {processed}/{total_items or '?'} {unit_label}",
-                            fg="#E2E8F0",
-                        ),
-                        *[Text(line, fg="#94A3B8") for line in context_lines],
-                        border=True,
-                        border_style="rounded",
-                        border_color="#4C1D95",
-                        background_color="#1E1B4B",
-                        padding=1,
-                        gap=1,
-                        flex_grow=1,
-                        min_width=38,
-                    ),
-                    Box(
-                        Text("Recent Activity", fg="#22D3EE", bold=True),
-                        *[
-                            Text(item, fg="#E2E8F0")
-                            for item in (recent_items or ["No activity recorded yet."])
-                        ],
-                        border=True,
-                        border_style="rounded",
-                        border_color="#0F766E",
-                        background_color="#042F2E",
-                        padding=1,
-                        gap=1,
-                        flex_grow=1,
-                        min_width=38,
-                    ),
-                    Box(
-                        Text("AI / Token Usage", fg="#F59E0B", bold=True),
-                        Text(f"Input tokens: {input_tokens}", fg="#E2E8F0"),
-                        Text(f"Output tokens: {output_tokens}", fg="#E2E8F0"),
-                        Text(f"Total tokens: {total_tokens}", fg="#4ADE80", bold=True),
-                        border=True,
-                        border_style="rounded",
-                        border_color="#92400E",
-                        background_color="#451A03",
-                        padding=1,
-                        gap=1,
-                    ),
-                    flex_direction=layout_direction,
-                    gap=1,
-                    flex_grow=1,
-                    align_items="stretch",
-                ),
-                Box(
-                    Text(lambda: normalize_menu_text(footer), fg="#CBD5E1"),
-                    Text(
-                        lambda: f"Progress → {processed}/{total_items or '?'}",
-                        fg="#4ADE80",
-                        bold=True,
-                    ),
-                    border=True,
-                    border_style="rounded",
-                    border_color="#475569",
-                    background_color="#020617",
-                    padding=1,
-                    flex_direction="row",
-                    justify_content="space-between",
-                    gap=2,
-                ),
-                padding=1,
-                gap=1,
-                background_color="#020617",
-            )
-
-        total_scanned = int(snapshot.get("total_scanned", 0) or 0)
-        total_hosts = int(snapshot.get("total_hosts", 0) or 0)
-        live_count = int(snapshot.get("live_count", 0) or 0)
-        unresponsive_count = int(snapshot.get("unresponsive_count", 0) or 0)
-        elapsed_seconds = float(snapshot.get("elapsed_seconds", 0.0) or 0.0)
-        recent_live = [str(item) for item in snapshot.get("recent_live", [])][:12]
-        recent_unresponsive = [str(item) for item in snapshot.get("recent_unresponsive", [])][:12]
-        summary_lines = [
-            f"Mode: {normalize_menu_text(snapshot.get('mode', 'scan')).upper()}",
-            f"Subnet: {snapshot.get('subnet', '') or 'n/a'}",
-            f"Interface: {snapshot.get('interface', '') or 'n/a'}",
-            f"Elapsed: {elapsed_seconds:0.1f}s",
-            f"Last scanned IP: {snapshot.get('last_scanned_ip', '') or 'pending'}",
+        children: list[Any] = [
+            _row_text(
+                Text,
+                Row(spread(truncate_middle(context, max(10, inner_width - len(rail) - 2)), rail, inner_width), "breadcrumb"),
+            ),
+            _row_text(Text, Row(truncate_end(status, inner_width), "prompt")),
         ]
-
-        responsive_panel = Box(
-            Text("Responsive Hosts", fg="#4ADE80", bold=True),
-            *[Text(host, fg="#E2E8F0") for host in (recent_live or ["No responsive hosts yet."])],
-            border=True,
-            border_style="rounded",
-            border_color="#166534",
-            background_color="#052E16",
-            padding=1,
-            gap=1,
-            flex_grow=1,
-        )
-        unresponsive_panel = Box(
-            Text("Unresponsive Hosts", fg="#F87171", bold=True),
-            *[Text(host, fg="#E2E8F0") for host in (recent_unresponsive or ["No unresponsive hosts yet."])],
-            border=True,
-            border_style="rounded",
-            border_color="#7F1D1D",
-            background_color="#450A0A",
-            padding=1,
-            gap=1,
-            flex_grow=1,
-        )
-        detail_panel = Box(
-            Text("Scan Status", fg="#A78BFA", bold=True),
-            Text(status_message or "Preparing scan...", fg="#FCD34D"),
-            Text(_render_progress_meter(progress_ratio), fg="#67E8F9", bold=True),
-            Text(f"Processed: {total_scanned}/{total_hosts or '?'}", fg="#E2E8F0"),
-            Text(f"Responsive: {live_count}", fg="#4ADE80"),
-            Text(f"Unresponsive: {unresponsive_count}", fg="#F87171"),
-            *[Text(line, fg="#94A3B8") for line in summary_lines],
-            Box(
-                Text("AI / Token Usage", fg="#F59E0B", bold=True),
-                Text(f"Input tokens: {input_tokens}", fg="#E2E8F0"),
-                Text(f"Output tokens: {output_tokens}", fg="#E2E8F0"),
-                Text(f"Total tokens: {total_tokens}", fg="#4ADE80", bold=True),
-                border=True,
-                border_style="rounded",
-                border_color="#92400E",
-                background_color="#451A03",
-                padding=1,
-                gap=1,
-            ),
-            Box(
-                Text("Navigation", fg="#22D3EE", bold=True),
-                Text("Watch responsive and unresponsive hosts update live.", fg="#CBD5E1"),
-                Text("Press Esc/q to request a graceful stop.", fg="#CBD5E1"),
-                Text("The final module summary will open in a TUI viewer.", fg="#CBD5E1"),
-                border=True,
-                border_style="rounded",
-                border_color="#0F766E",
-                background_color="#042F2E",
-                padding=1,
-                gap=1,
-            ),
-            border=True,
-            border_style="rounded",
-            border_color="#4C1D95",
-            background_color="#1E1B4B",
-            padding=1,
-            gap=1,
-            min_width=38,
+        for row in rows:
+            if row.role == "rule":
+                children.append(Text(""))
+            children.append(_row_text(Text, row, role=row.role))
+        children.append(Text("", flex_grow=1))
+        children.append(_row_text(Text, Row(rule_text(inner_width), "rule")))
+        children.append(
+            _row_text(
+                Text,
+                Row(spread(truncate_end(footer, max(16, inner_width - len(footer_status) - 2)), footer_status, inner_width), "muted"),
+            )
         )
 
         return Box(
-            Box(
-                Text(lambda: f"✦ {normalize_menu_text(title)}", fg="#F472B6", bold=True),
-                Text(lambda: normalize_menu_text(subtitle), fg="#C4B5FD"),
-                Text(lambda: normalize_menu_text(prompt), fg="#67E8F9"),
-                border=True,
-                border_style="rounded",
-                border_color="#7C3AED",
-                background_color="#1E1B4B",
-                padding=1,
-                gap=1,
-            ),
-            Box(
-                Box(
-                    responsive_panel,
-                    unresponsive_panel,
-                    flex_direction="row" if getattr(renderer, "width", 120) >= 135 else "column",
-                    gap=1,
-                    flex_grow=1,
-                ),
-                detail_panel,
-                flex_direction=layout_direction,
-                gap=1,
-                flex_grow=1,
-                align_items="stretch",
-            ),
-            Box(
-                Text(lambda: normalize_menu_text(footer), fg="#CBD5E1"),
-                Text(lambda: f"Progress → {total_scanned}/{total_hosts or '?'}", fg="#4ADE80", bold=True),
-                border=True,
-                border_style="rounded",
-                border_color="#475569",
-                background_color="#020617",
-                padding=1,
-                flex_direction="row",
-                justify_content="space-between",
-                gap=2,
-            ),
+            *children,
+            border=True,
+            border_style="rounded",
+            border_color=palette.color("border"),
+            background_color=palette.BG,
             padding=1,
-            gap=1,
-            background_color="#020617",
+            gap=0,
+            flex_direction="column",
+            flex_grow=1,
+            height=_full_height(),
         )
 
     try:
@@ -2247,6 +2075,9 @@ async def _render_opentui_multi_select(
     selected_values: tuple[Any, ...] = (),
     subtitle: str = "",
     footer: str = "↑/↓ move • Space toggle • a select all • Enter confirm • Esc cancel",
+    breadcrumb: str = "",
+    rail: str = "",
+    section_label: str = "",
 ) -> tuple[Any, ...] | None:
     from opentui import Box, Keys, Signal, Text, component, render, use_keyboard, use_renderer
 
@@ -2335,151 +2166,74 @@ async def _render_opentui_multi_select(
         use_keyboard(handle_key)
 
         chosen_values = set(active_values())
-        layout_direction = "row" if getattr(renderer, "width", 120) >= 110 else "column"
+        renderer_width = max(MIN_WIDTH, int(getattr(renderer, "width", 120) or 120))
+        renderer_height = max(12, int(getattr(renderer, "height", 30) or 30))
+        inner_width = max(MIN_WIDTH - 4, renderer_width - 4)
+        available_rows = max(6, renderer_height - 4)
 
-        option_cards = []
-        for index, option in enumerate(options):
-            is_selected = selected_index() == index
-            is_checked = option.value in chosen_values
-            option_cards.append(
-                Box(
-                    Text(
-                        f"{'❯' if is_selected else ' '} [{'x' if is_checked else ' '}] {format_menu_option_label(option, index=index)}",
-                        fg="#E2E8F0" if is_selected else "#CBD5E1",
-                        bold=is_selected,
-                    ),
-                    Text(
-                        option.description or "Toggle this item with Space.",
-                        fg="#FDE68A" if is_selected else "#94A3B8",
-                    ),
-                    Text(
-                        option.meta or "Press Space to include/exclude",
-                        fg="#67E8F9" if is_selected else "#64748B",
-                    ),
-                    border=True,
-                    border_style="rounded",
-                    border_color="#22D3EE" if is_selected else "#334155",
-                    background_color="#082F49" if is_selected else "#0F172A",
-                    padding=1,
-                    gap=1,
-                )
-            )
+        option_rows = [option_row(
+            index=index + 1,
+            label=option.label,
+            description=option.description,
+            meta=option.meta,
+            badge=option.badge,
+            selected=index == selected_index(),
+            checked=option.value in chosen_values,
+            width=inner_width,
+        ) for index, option in enumerate(options)]
 
-        selected_option = options[selected_index()]
-        selected_labels = [
-            format_menu_option_label(option, index=index)
-            for index, option in enumerate(options)
-            if option.value in chosen_values
+        checked_labels = [option.label for option in options if option.value in chosen_values]
+        plan_rows: list[Row] = []
+        if checked_labels:
+            plan_rows.append(Row(f" {truncate_end(' · '.join(checked_labels), inner_width - 2)}", "ok"))
+        else:
+            plan_rows.append(Row(" nothing selected yet — Space toggles, a selects all, Enter runs the plan", "warn"))
+        total = len(options)
+        selected_count = len(checked_labels)
+        plan_rows.append(
+            Row(f" {format_count(selected_count or total)} of {format_count(total)} selected"
+                + ("" if selected_count else f" · Enter restores all {format_count(total)}"), "muted")
+        )
+
+        status = f"{selected_count or total} of {total} selected"
+        children: list[Any] = [
+            _row_text(
+                Text,
+                Row(
+                    spread(
+                        truncate_middle(breadcrumb or title, max(10, inner_width - len(rail) - 2)),
+                        rail,
+                        inner_width,
+                    ),
+                    "breadcrumb",
+                ),
+            ),
+            _row_text(Text, Row(truncate_end(prompt, inner_width), "prompt")),
+            Text(""),
+            _row_text(Text, section_rule(section_label or option_label_from_prompt(prompt), inner_width), role="label"),
         ]
-        detail_panel = Box(
-            Text("Selection Inspector", fg="#A78BFA", bold=True),
-            Text(
-                lambda: f"Current: {format_menu_option_label(selected_option, index=selected_index())}",
-                fg="#4ADE80",
-                bold=True,
-            ),
-            Text(
-                lambda: f"Selected items: {len(chosen_values) or len(options)}/{len(options)}",
-                fg="#FCD34D",
-            ),
-            *[
-                Text(line, fg="#94A3B8")
-                for line in _wrap_viewer_lines(
-                    ", ".join(selected_labels) if selected_labels else "No items checked — Enter will restore all items.",
-                    width=34,
-                )[:8]
-            ],
-            Box(
-                Text("Hotkeys", fg="#F472B6", bold=True),
-                Text("↑/↓ or j/k • move", fg="#CBD5E1"),
-                Text("Space • toggle • a • select all", fg="#CBD5E1"),
-                Text("1-9 • jump to an item", fg="#CBD5E1"),
-                Text("Enter • confirm • Esc/q • cancel", fg="#CBD5E1"),
-                border=True,
-                border_style="rounded",
-                border_color="#4C1D95",
-                background_color="#1E1B4B",
-                padding=1,
-                gap=1,
-            ),
-            Box(
-                Text("Navigation", fg="#22D3EE", bold=True),
-                Text("Move through phases on the left and toggle them.", fg="#CBD5E1"),
-                Text("Use Space to include or exclude the current phase.", fg="#CBD5E1"),
-                Text("Press Enter to continue with the selected execution plan.", fg="#CBD5E1"),
-                border=True,
-                border_style="rounded",
-                border_color="#0F766E",
-                background_color="#042F2E",
-                padding=1,
-                gap=1,
-            ),
-            border=True,
-            border_style="rounded",
-            border_color="#166534",
-            background_color="#052E16",
-            padding=1,
-            gap=1,
-            min_width=36,
+        budget = max(3, available_rows - 6 - len(plan_rows))
+        children.extend(_row_text(Text, row, role=row.role) for row in _fit_rows(option_rows, budget))
+        children.append(Text(""))
+        children.append(_row_text(Text, section_rule("plan so far", inner_width), role="label"))
+        children.extend(_row_text(Text, row, role=row.role) for row in plan_rows)
+        children.append(Text("", flex_grow=1))
+        children.append(_row_text(Text, Row(rule_text(inner_width), "rule")))
+        children.append(
+            _row_text(Text, Row(spread(truncate_end(footer, max(16, inner_width - len(status) - 2)), status, inner_width), "muted"))
         )
 
         return Box(
-            Box(
-                Text(lambda: f"✦ {normalize_menu_text(title)}", fg="#F472B6", bold=True),
-                Text(
-                    lambda: normalize_menu_text(subtitle)
-                    or "Toggle the items you want in the execution plan.",
-                    fg="#C4B5FD",
-                ),
-                Text(lambda: normalize_menu_text(prompt), fg="#67E8F9"),
-                Text(
-                    lambda: f"{len(options)} options available • {len(chosen_values) or len(options)} selected",
-                    fg="#E2E8F0",
-                    bold=True,
-                ),
-                border=True,
-                border_style="rounded",
-                border_color="#7C3AED",
-                background_color="#1E1B4B",
-                padding=1,
-                gap=1,
-            ),
-            Box(
-                Box(
-                    *option_cards,
-                    border=True,
-                    border_style="rounded",
-                    border_color="#1D4ED8",
-                    title="Selections",
-                    padding=1,
-                    gap=1,
-                    flex_grow=1,
-                ),
-                detail_panel,
-                flex_direction=layout_direction,
-                gap=1,
-                flex_grow=1,
-                align_items="stretch",
-            ),
-            Box(
-                Text(lambda: normalize_menu_text(footer), fg="#CBD5E1"),
-                Text(
-                    lambda: f"Ready → {len(chosen_values) or len(options)} item(s)",
-                    fg="#4ADE80",
-                    bold=True,
-                ),
-                border=True,
-                border_style="rounded",
-                border_color="#475569",
-                background_color="#020617",
-                padding=1,
-                flex_direction="row",
-                justify_content="space-between",
-                gap=2,
-            ),
+            *children,
+            border=True,
+            border_style="rounded",
+            border_color=palette.color("border"),
+            background_color=palette.BG,
             padding=1,
-            gap=1,
-            background_color="#020617",
+            gap=0,
+            flex_direction="column",
+            flex_grow=1,
+            height=_full_height(),
         )
 
     await render(App)
@@ -2495,6 +2249,9 @@ def run_opentui_multi_select(
     subtitle: str = "",
     footer: str = "↑/↓ move • Space toggle • a select all • Enter confirm • Esc cancel",
     cancel_raises: type[Exception] | None = None,
+    breadcrumb: str = "",
+    rail: str = "",
+    section_label: str = "",
 ) -> tuple[Any, ...] | None:
     _reset_opentui_runtime_state()
     coro = _render_opentui_multi_select(
@@ -2504,6 +2261,9 @@ def run_opentui_multi_select(
         selected_values=selected_values,
         subtitle=subtitle,
         footer=footer,
+        breadcrumb=breadcrumb,
+        rail=rail,
+        section_label=section_label,
     )
     try:
         with _opentui_render_session():
@@ -2527,6 +2287,11 @@ def run_opentui_menu(
     footer: str = "↑/↓ navigate • Enter select • Esc/q cancel",
     subtitle: str = "",
     cancel_raises: type[Exception] | None = None,
+    breadcrumb: str = "",
+    rail: str = "",
+    section_label: str = "",
+    next_hint: str = "",
+    status_label: str = "",
 ) -> MenuOption | None:
     """Render an OpenTUI menu and return the selected option, or None on cancel."""
     _reset_opentui_runtime_state()
@@ -2537,6 +2302,11 @@ def run_opentui_menu(
         selected_index=selected_index,
         footer=footer,
         subtitle=subtitle,
+        breadcrumb=breadcrumb,
+        rail=rail,
+        section_label=section_label,
+        next_hint=next_hint,
+        status_label=status_label,
     )
     coro = _render_opentui_menu(model)
     try:

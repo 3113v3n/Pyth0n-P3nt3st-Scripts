@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from handlers import FileHandler
 from handlers.navigation import BackToMainMenu, BackToPreviousMenu
@@ -757,209 +758,181 @@ class UserFlowMixin(FileHandler):
     }
 
     def agent_ui_handler(self) -> dict:
-        """Collect backend, model, modules, and scope for the En3L agent."""
+        """Ask what the operator wants, derive the plan, confirm it, and go.
+
+        This used to be four selections — backend, model, "which modules", then a
+        scope string — and the module question still left the operator reasoning
+        about modules even when they had picked "All Modules". Now there is one
+        field: the request. The request is turned into a plan (targets, modules,
+        and therefore the agent's toolsets) by ``utils.shared.agent_intent``, and
+        the plan is confirmed once. Backend and model come from the configuration
+        unless the operator asks to change them.
+        """
         from handlers.navigation import BackToMainMenu
         from utils.shared.agent_config import AgentConfig
+        from utils.shared.agent_intent import describe_intent, infer_intent
 
         cfg = AgentConfig.load()
         state = self._get_menu_state("agent")
         step = state.get("step", 0)
 
+        def _enabled_modules() -> list[str]:
+            return [
+                module
+                for module in ("mobile", "internal", "external", "va", "password")
+                if cfg.is_module_enabled(module)
+            ]
+
         while True:
             try:
-                # ── Step 0: Backend selection ────────────────────────────────
+                # ── Step 0: the request ──────────────────────────────────────
                 if step == 0:
-                    # Only offer backends that are ready to use in the current environment.
-                    _ALL_BACKENDS = [
-                        {
-                            "value": "anthropic",
-                            "label": "Anthropic Claude",
-                            "description": "Claude Opus/Sonnet/Haiku via Anthropic API",
-                            "aliases": ("a",),
-                        },
-                        {
-                            "value": "openai",
-                            "label": "OpenAI / Azure",
-                            "description": "GPT models via OpenAI or Azure (reads ~/.codex/config.toml)",
-                            "aliases": ("o",),
-                        },
-                        {
-                            "value": "hermes",
-                            "label": "Hermes Agent",
-                            "description": "Route through the local Hermes runtime and configured provider bridge",
-                            "aliases": ("h",),
-                        },
-                        {
-                            "value": "deepseek",
-                            "label": "DeepSeek",
-                            "description": "DeepSeek-V3 / R1 via DeepSeek API",
-                            "aliases": ("d",),
-                        },
-                        {
-                            "value": "gemini",
-                            "label": "Gemini",
-                            "description": "Google Gemini via GEMINI_API_KEY",
-                            "aliases": ("g",),
-                        },
-                        {
-                            "value": "ollama",
-                            "label": "Ollama (local)",
-                            "description": "Any local model via Ollama — no API key required",
-                            "aliases": ("l",),
-                        },
-                    ]
+                    backend = str(state.get("backend") or cfg.backend)
+                    model = str(state.get("model") or cfg.models.get(backend, cfg.model))
+                    if not self._agent_has_credentials(backend):
+                        self.print_error_message(
+                            f"No credentials found for '{backend}'. Set the matching API key "
+                            "env var (or pick another backend) and try again."
+                        )
+                        raise BackToMainMenu
+
+                    enabled = _enabled_modules()
+                    request = self.get_user_input(
+                        "What should the agent do, and against which target? "
+                        f"(backend {backend} · model {model} · modules available: {', '.join(enabled) or 'none'}) "
+                        "Examples: assess the APK at /srv/samples/app.apk · recon example.com · "
+                        "host discovery on 10.10.0.0/24 · ingest /data/scan.nessus\n"
+                        "  > "
+                    )
+                    request = str(request or "").strip()
+                    if not request:
+                        self.print_error_message("Describe the task first — the agent has nothing to plan.")
+                        continue
+
+                    state["request"] = request
+                    step = 1
+                    continue
+
+                # ── Step 1: plan it, then confirm once ───────────────────────
+                if step == 1:
+                    request = str(state.get("request", "")).strip()
+                    if not request:
+                        step = 0
+                        continue
+
+                    backend = str(state.get("backend") or cfg.backend)
+                    model = str(state.get("model") or cfg.models.get(backend, cfg.model))
+                    enabled = _enabled_modules()
+
+                    # The request is the plan's input; the selected backend may
+                    # refine it when one is reachable, otherwise the deterministic
+                    # reading stands.
+                    ai_client = None
+                    use_model = os.environ.get("PENTEST_AGENT_INTENT_MODEL", "1") != "0"
+                    if use_model:
+                        try:
+                            from utils.shared.ai_assistant import PentestAI
+
+                            os.environ["PENTEST_AI_BACKEND"] = backend
+                            os.environ["PENTEST_AI_MODEL"] = model
+                            candidate = PentestAI()
+                            ai_client = candidate if getattr(candidate, "enabled", False) else None
+                        except Exception:
+                            ai_client = None
+
+                    intent = infer_intent(
+                        request,
+                        ai_client=ai_client,
+                        enabled_modules=enabled,
+                        use_model=bool(ai_client),
+                    )
+                    state["intent"] = intent
+
+                    plan_lines = describe_intent(intent)
+                    headline = (
+                        f"Modules: {', '.join(intent.modules) or 'none'}  │  "
+                        f"tools: {len(intent.toolsets)}  │  "
+                        f"targets: {', '.join(intent.targets[:2]) or 'from the request'}"
+                    )
+                    action = self.prompt_for_choice(
+                        title="En3L AI Agent — confirm the plan",
+                        prompt=f"{headline}",
+                        choices=[
+                            {
+                                "value": "run",
+                                "label": "Run this plan",
+                                "description": (
+                                    f"{intent.plan[0] if intent.plan else 'Run the request as described'} "
+                                    f"— {intent.rationale} ({intent.source} plan, {intent.confidence:.0%})"
+                                ),
+                                "aliases": ("r", "y", ""),
+                            },
+                            {
+                                "value": "edit",
+                                "label": "Edit the request",
+                                "description": "Rewrite the task; the plan is recomputed from it",
+                                "aliases": ("e",),
+                            },
+                            {
+                                "value": "backend",
+                                "label": "Change backend / model",
+                                "description": f"Currently {backend} · {model}",
+                                "aliases": ("b",),
+                            },
+                        ],
+                        default="run",
+                    )
+
+                    if action == "edit":
+                        step = 0
+                        continue
+                    if action == "backend":
+                        step = 2
+                        continue
+
+                    state.pop("step", None)
+                    state.pop("request", None)
+                    self._print_agent_plan(plan_lines)
+                    return {
+                        "request": intent.request,
+                        "scope": intent.request,
+                        "modules": list(intent.modules),
+                        "toolsets": list(intent.toolsets),
+                        "plan": list(intent.plan),
+                        "rationale": intent.rationale,
+                        "intent_source": intent.source,
+                        "intent_confidence": intent.confidence,
+                        "backend": backend,
+                        "model": model,
+                    }
+
+                # ── Step 2: backend + model, one selection ───────────────────
+                if step == 2:
+                    options = self._agent_backend_model_choices()
                     available = [
-                        b for b in _ALL_BACKENDS
-                        if self._agent_has_credentials(str(b["value"]))
+                        option for option in options
+                        if self._agent_has_credentials(str(option["value"]).split(":", 1)[0])
                     ]
                     if not available:
                         self.print_error_message(
                             "No AI backends are configured. Set an API key env var "
-                            "(ANTHROPIC_API_KEY, AZURE_OPENAI_API_KEY, etc.) and try again."
+                            "(ANTHROPIC_API_KEY, OPENAI_API_KEY, …) and try again."
                         )
-                        raise BackToMainMenu
-
-                    # Default to first available backend, or the one that was previously configured
-                    default_backend = cfg.backend if self._agent_has_credentials(cfg.backend) else available[0]["value"]
-                    state["backend"] = self.prompt_for_choice(
-                        title="En3L Agent — Backend",
-                        prompt="Choose the AI backend for this assessment. (Only ready backends are shown.)",
-                        choices=available,
-                        default=default_backend,
-                    )
-                    step = 1
-                    continue
-
-                # ── Step 1: Model selection ──────────────────────────────────
-                if step == 1:
-                    backend = state.get("backend", cfg.backend)
-                    model_choices = list(self._AGENT_BACKEND_MODELS.get(backend, []))
-
-                    # For openai/azure: read actual deployment names from codex config
-                    if backend == "openai":
-                        from utils.shared.agent_config import _load_codex_openai_config
-                        codex = _load_codex_openai_config()
-                        if codex.get("model"):
-                            codex_model = codex["model"]
-                            codex_provider = codex.get("provider", "azure").title()
-                            model_choices = [
-                                {"value": codex_model, "label": f"{codex_model}  ({codex_provider})",
-                                 "description": f"Active deployment in {codex_provider} — from ~/.codex/config.toml"},
-                                {"value": "gpt-4o",        "label": "gpt-4o",        "description": "Standard GPT-4o (must be deployed on your endpoint)"},
-                                {"value": "gpt-4-turbo",   "label": "gpt-4-turbo",   "description": "GPT-4 Turbo"},
-                                {"value": "gpt-3.5-turbo", "label": "gpt-3.5-turbo", "description": "Fast and economical"},
-                            ]
-
-                    if not model_choices:
-                        # Hermes or unknown — skip model picker
-                        state["model"] = cfg.models.get(backend, cfg.model)
-                        step = 2
+                        step = 1
                         continue
 
-                    default_model = (
-                        model_choices[0]["value"] if backend == "openai"
-                        else cfg.models.get(backend, model_choices[0]["value"])
+                    current = f"{state.get('backend') or cfg.backend}:{state.get('model') or cfg.model}"
+                    chosen = self.prompt_for_choice(
+                        title="En3L AI Agent — backend and model",
+                        prompt="One choice sets both the backend and its model.",
+                        choices=available,
+                        default=current if any(option["value"] == current for option in available) else available[0]["value"],
                     )
-                    state["model"] = self.prompt_for_choice(
-                        title=f"En3L Agent — Model ({backend})",
-                        prompt="Choose the model to use for this assessment.",
-                        choices=model_choices,
-                        default=default_model,
-                    )
-                    step = 2
+                    backend_value, _, model_value = str(chosen).partition(":")
+                    state["backend"] = backend_value
+                    state["model"] = model_value or cfg.models.get(backend_value, cfg.model)
+                    step = 1
                     continue
-
-                # ── Step 2: Module selection ─────────────────────────────────
-                if step == 2:
-                    # Reload config with newly selected backend so enabled-map is accurate
-                    import os
-                    os.environ["PENTEST_AI_BACKEND"] = state.get("backend", cfg.backend)
-                    os.environ["PENTEST_AI_MODEL"]   = state.get("model", cfg.model)
-                    cfg2 = AgentConfig.load()
-
-                    enabled_modules = [
-                        module_name
-                        for module_name in ("mobile", "internal", "external", "va", "password")
-                        if cfg2.is_module_enabled(module_name)
-                    ]
-                    disabled_modules = [
-                        module_name
-                        for module_name in ("mobile", "internal", "external", "va", "password")
-                        if module_name not in enabled_modules
-                    ]
-
-                    module_choice = self.prompt_for_choice(
-                        title="En3L Agent — Modules",
-                        prompt=(
-                            "Which assessment modules should the agent run? "
-                            f"Enabled now: {', '.join(enabled_modules) or 'none'}."
-                            + (
-                                f" Disabled by config: {', '.join(disabled_modules)}."
-                                if disabled_modules
-                                else ""
-                            )
-                        ),
-                        choices=[
-                            {"value": "all",      "label": "All Modules",    "description": "Agent selects the right modules for your scope (recommended)", "aliases": ("a",)},
-                            {"value": "mobile",   "label": "Mobile only",    "description": "Static APK / IPA assessment",                                   "aliases": ("m",)},
-                            {"value": "internal", "label": "Internal only",  "description": "Internal network pentest",                                       "aliases": ("i",)},
-                            {"value": "external", "label": "External only",  "description": "External recon and web assessment",                              "aliases": ("e",)},
-                            {"value": "va",       "label": "VA only",        "description": "Vulnerability assessment — Nessus / CSV reports",               "aliases": ("v",)},
-                        ],
-                        default="all",
-                    )
-                    state["modules"] = module_choice
-                    step = 3
-                    continue
-
-                # ── Step 3: Scope input ──────────────────────────────────────
-                if step == 3:
-                    backend = state.get("backend", cfg.backend)
-                    model   = state.get("model",   cfg.model)
-                    key_ok  = self._agent_has_credentials(backend)
-
-                    if not key_ok:
-                        self.print_error_message(
-                            f"No credentials found for '{backend}'. "
-                            f"Set the matching API key env var and try again."
-                        )
-                        raise BackToMainMenu
-
-                    import os
-                    os.environ["PENTEST_AI_BACKEND"] = backend
-                    os.environ["PENTEST_AI_MODEL"] = model
-                    cfg_selected = AgentConfig.load()
-
-                    scope = self.get_user_input(
-                        "\n[+] En3L Agent target scope\n"
-                        f"    backend: {backend}   model: {model}   auth: {'✓ ready' if key_ok else '✗ missing'}\n"
-                        "    Examples:\n"
-                        "      Mobile APK at /path/app.apk, target AppName\n"
-                        "      Internal subnet 10.0.0.0/24\n"
-                        "      External domain example.com\n\n"
-                        "    Scope: "
-                    )
-
-                    module_choice = state.get("modules", "all")
-                    active_modules = (
-                        [module_choice]
-                        if module_choice != "all"
-                        else [
-                            module_name
-                            for module_name in ("mobile", "internal", "external", "va", "password")
-                            if cfg_selected.is_module_enabled(module_name)
-                        ]
-                    )
-
-                    # Clear step state so next run starts fresh
-                    state.pop("step", None)
-
-                    return {
-                        "scope":   scope,
-                        "modules": active_modules,
-                        "backend": backend,
-                        "model":   model,
-                    }
 
             except BackToMainMenu:
                 state["step"] = max(0, step - 1)
@@ -967,6 +940,80 @@ class UserFlowMixin(FileHandler):
                     raise
                 step = state["step"]
                 continue
+
+    def _print_agent_plan(self, plan_lines: Sequence[str]) -> None:
+        """Echo the derived plan into the transcript so the run records its own reasoning."""
+        try:
+            self.print_info_message("En3L Agent plan — " + " │ ".join(plan_lines[:2]))
+            for line in plan_lines[2:]:
+                self.print_info_message(f"  {line}")
+        except Exception:
+            return
+
+    def _agent_backend_model_choices(self) -> list[dict]:
+        """Every usable (backend, model) pair as one menu, not two questions.
+
+        Hermes is only offered when its runtime is importable, and each entry is
+        labelled with what it is: the router backends name their provider, and the
+        Hermes entry says it runs as an independent agent.
+        """
+        choices: list[dict] = []
+        labels = {
+            "anthropic": "Anthropic Claude",
+            "openai": "OpenAI / Azure",
+            "deepseek": "DeepSeek",
+            "gemini": "Gemini",
+            "ollama": "Ollama (local)",
+        }
+        for backend, models in self._AGENT_BACKEND_MODELS.items():
+            if backend == "hermes":
+                continue  # added below, with its mode named, and only when ready
+            provider = labels.get(backend, backend)
+            for model in models:
+                choices.append({
+                    "value": f"{backend}:{model['value']}",
+                    # the model names the row (the label column is narrow); the
+                    # provider leads the description so the pair is still obvious
+                    "label": str(model["label"]),
+                    "description": f"{provider} · {model.get('description', '')}".strip(" ·"),
+                })
+            if backend == "openai" and not models:
+                choices.append({
+                    "value": "openai:" + self._agent_codex_default_model(),
+                    "label": "Codex default deployment",
+                    "description": f"{provider} · model read from ~/.codex/config.toml at run time",
+                })
+        if self._agent_hermes_ready():
+            choices.append({
+                "value": "hermes:hermes-agent",
+                "label": "Hermes — independent agent",
+                "description": (
+                    "The local Hermes harness runs its own tool loop (toolsets, turns and run "
+                    "budget from config/agent.yaml) and En3L consumes its report"
+                ),
+            })
+        return choices
+
+    @staticmethod
+    def _agent_codex_default_model() -> str:
+        try:
+            from utils.shared.agent_config import _load_codex_openai_config
+
+            return str(_load_codex_openai_config().get("model") or "gpt-4o")
+        except Exception:
+            return "gpt-4o"
+
+    @staticmethod
+    def _agent_hermes_ready() -> bool:
+        """True when the Hermes runtime can actually be driven from here."""
+        try:
+            from utils.shared.hermes_bridge import HermesBridge
+
+            runtime = HermesBridge().describe_local_runtime()
+            return bool(runtime)
+        except Exception:
+            return False
+
 
     @staticmethod
     def _agent_has_credentials(backend: str) -> bool:

@@ -315,6 +315,14 @@ class FrameworkRuntimeMixin:
             return False
 
     def _show_module_output_transcript(self, module: str) -> None:
+        """Surface the output captured during a module run. Never discard it.
+
+        Module output is withheld from the terminal while a run is in flight so
+        the TUI can own the screen, which makes this transcript the only copy of
+        what the module did. Every exit path from a captured run must come
+        through here: a path that skips it leaves the operator looking at an
+        empty screen with a cursor and no way to tell whether anything ran.
+        """
         try:
             from handlers.screen import ScreenHandler
             transcript = ScreenHandler.consume_output_transcript()
@@ -323,6 +331,14 @@ class FrameworkRuntimeMixin:
         if not transcript:
             return
         if not self._can_render_interactive_tui():
+            if not getattr(self, "_module_output_captured", False):
+                # The output already reached the terminal as it was produced, so
+                # the transcript is only a shadow copy — printing it again would
+                # repeat the whole run.
+                return
+            # Captured, but there is no viewer to render into: the promise that
+            # one would show this has to be honoured by printing it instead.
+            DisplayHandler.flush_captured_output(transcript)
             return
 
         user_handler = None
@@ -339,9 +355,28 @@ class FrameworkRuntimeMixin:
                 body=transcript,
                 subtitle="Captured workflow summary and generated paths",
             )
+            return
+        # TUI is available but there is no viewer to hand it to: print it rather
+        # than dropping the run's output on the floor.
+        DisplayHandler.flush_captured_output(transcript)
 
     def _set_interactive_output_capture(self, enabled: bool) -> None:
-        DisplayHandler.set_stdout_suppressed(enabled)
+        """Capture module output, but only when something will render it.
+
+        Suppressing the terminal with no TUI surface to show the transcript in
+        throws the module's whole output away — the common cause of a module
+        finishing on a blank screen with a blinking cursor. With nothing to
+        render into, let the output through to the terminal as it happens.
+        """
+        if not enabled:
+            # Leave the record of whether *this run* was captured intact: the
+            # flush that follows the run reads it to decide whether the
+            # transcript is the only copy or a shadow of output already printed.
+            DisplayHandler.set_stdout_suppressed(False)
+            return
+        capturing = self._can_render_interactive_tui()
+        self._module_output_captured = capturing
+        DisplayHandler.set_stdout_suppressed(capturing)
 
     def _run_interactive_module(self, test_domain: str, user, run_started_at: float) -> None:
         self._clear_module_output_transcript()
@@ -350,6 +385,7 @@ class FrameworkRuntimeMixin:
         monitor_state = None
         enel = None
         enel_state = None
+        failed = False
         try:
             if not getattr(self, "check_packages")(test_domain):
                 getattr(self, "print_info_message")(
@@ -368,6 +404,7 @@ class FrameworkRuntimeMixin:
             )
             getattr(self, "process_domain")(test_domain)
         except Exception as error:
+            failed = True
             runtime_payload = self._finalize_ai_runtime_monitor(
                 monitor,
                 monitor_state,
@@ -407,8 +444,13 @@ class FrameworkRuntimeMixin:
             self._maybe_auto_dispatch_en3l_action(enel_payload)
         finally:
             self._set_interactive_output_capture(False)
+            # Flush here, not after the try block: the early return above (package
+            # install failed) is a normal exit, and skipping the flush on it left
+            # the operator on a blank screen with the run's output discarded. A
+            # raised error is already reported by the caller, so it is excluded.
+            if not failed:
+                self._show_module_output_transcript(test_domain)
 
-        self._show_module_output_transcript(test_domain)
         self._print_space_recovery_hint(test_domain, run_started_at)
 
     def run_program(self) -> None:
@@ -500,6 +542,7 @@ class FrameworkRuntimeMixin:
             monitor_state = None
             enel = None
             enel_state = None
+            failed = False
             try:
                 if not getattr(self, "check_packages")(test_domain):
                     getattr(self, "print_info_message")(
@@ -517,6 +560,7 @@ class FrameworkRuntimeMixin:
                 )
                 getattr(self, "process_domain")(test_domain, user_data=user_data)
             except Exception as error:
+                failed = True
                 runtime_payload = self._finalize_ai_runtime_monitor(
                     monitor,
                     monitor_state,
@@ -556,7 +600,10 @@ class FrameworkRuntimeMixin:
                 self._maybe_auto_dispatch_en3l_action(enel_payload)
             finally:
                 self._set_interactive_output_capture(False)
-            self._show_module_output_transcript(str(test_domain or "module"))
+                # Same rule as the interactive loop: the package-failure return
+                # above must still surface the captured output.
+                if not failed:
+                    self._show_module_output_transcript(str(test_domain or "module"))
             self._print_space_recovery_hint(str(test_domain or "module"), run_started_at)
 
         except KeyboardInterrupt:

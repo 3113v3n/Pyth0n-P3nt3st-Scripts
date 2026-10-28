@@ -352,3 +352,58 @@ def test_prompt_for_multi_choice_esc_raises_back_to_previous_menu(monkeypatch):
             prompt="Select phases",
             choices=[{"value": "recon", "label": "Recon"}],
         )
+
+
+# --------------------------------------------------------------------------- #
+# flow chrome wiring (breadcrumb + named section)
+# --------------------------------------------------------------------------- #
+
+
+def test_prompt_for_choice_carries_the_breadcrumb_and_names_the_question(monkeypatch):
+    import handlers.screen as screen_module
+    from handlers.opentui_menu import MenuOption
+
+    captured: dict = {}
+
+    def fake_menu(**kwargs):
+        captured.update(kwargs)
+        return MenuOption("New Scan", "scan")
+
+    monkeypatch.setattr(screen_module, "run_opentui_menu", fake_menu)
+    monkeypatch.setattr(screen_module, "ensure_opentui_menu_enabled", lambda **kwargs: None)
+
+    handler = ScreenHandler.__new__(ScreenHandler)  # these prompts are instance methods
+    ScreenHandler.set_breadcrumb_context("En3L", "Internal")
+    try:
+        chosen = handler.prompt_for_choice(
+            title="Internal",
+            prompt="Choose the internal network workflow.",
+            choices=[{"value": "scan", "label": "New Scan", "description": "Fresh discovery"}],
+        )
+    finally:
+        ScreenHandler.clear_breadcrumb_context()
+
+    assert chosen == "scan"
+    assert captured["breadcrumb"] == "En3L › Internal"
+    assert captured["section_label"] == "WHICH INTERNAL NETWORK WORKFLOW?"
+    assert "Selection Inspector" not in captured
+
+
+def test_prompt_format_names_the_field(monkeypatch):
+    import handlers.screen as screen_module
+
+    captured: dict = {}
+
+    def fake_input(**kwargs):
+        captured.update(kwargs)
+        return "/srv/samples"
+
+    monkeypatch.setattr(screen_module, "run_opentui_text_input", fake_input)
+    monkeypatch.setattr(screen_module, "ensure_opentui_menu_enabled", lambda **kwargs: None)
+
+    instance = ScreenHandler.__new__(ScreenHandler)
+    value = instance.prompt_format("Enter full path to your cracked hashes", path=True)
+
+    assert value == "/srv/samples"
+    assert captured["label"] == "CRACKED HASHES FILE"
+    assert captured["breadcrumb"] == "En3L"

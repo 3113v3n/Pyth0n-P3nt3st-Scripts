@@ -20,6 +20,7 @@ from handlers.argument_validation import (
 )
 from handlers.custom_parser import CustomArgumentParser, CustomHelp
 from handlers.messages import DisplayHandler
+from utils.internal.netexec_techniques import TECHNIQUES as TECHNIQUE_CHOICES
 from utils.internal.scan_session import ScanSessionStore
 from utils.shared.errors import ModuleArgumentError
 from utils.shared.validators import Validator
@@ -181,9 +182,31 @@ class InteractionHandler:
         parser.add_argument(
             "-d",
             "--domain",
-            required=True,
             type=str,
-            help="Domain to test (e.g., example.com)",
+            default="",
+            help="Domain to test (e.g., example.com). Omit when using --targets.",
+        )
+        parser.add_argument(
+            "--targets",
+            type=str,
+            default="",
+            help=(
+                "Comma-separated endpoints to assess directly (URLs or host:port) instead of "
+                "enumerating from a root domain. Used to apply the external techniques to "
+                "endpoints discovered by another module."
+            ),
+        )
+        parser.add_argument(
+            "--origin",
+            type=str,
+            default="",
+            help="Where the supplied targets came from (e.g. 'mobile:app.apk'); recorded in the run policy.",
+        )
+        parser.add_argument(
+            "--focus-tags",
+            type=str,
+            default="",
+            help="Comma-separated nuclei tag focus for targeted runs (e.g. 'firebase,exposure').",
         )
         parser.add_argument(
             "--phases",
@@ -279,6 +302,64 @@ class InteractionHandler:
             type=str,
             default="",
             help="Optional JSON file describing a proxy-backed MITM/TLS validation workflow.",
+        )
+        parser.add_argument(
+            "--rea-binary-analysis",
+            dest="rea_binary_analysis",
+            action="store_true",
+            default=True,
+            help=(
+                "Run the REA binary analysis stage: package inventory, native library layout, secrets "
+                "from the shipped binaries, integrity-control classification and the Frida navigation "
+                "script. Enabled by default."
+            ),
+        )
+        parser.add_argument(
+            "--no-rea-binary-analysis",
+            dest="rea_binary_analysis",
+            action="store_false",
+            help="Skip the REA binary analysis stage.",
+        )
+        parser.add_argument(
+            "--adb-dast",
+            dest="adb_dast",
+            action="store_true",
+            default=True,
+            help=(
+                "Run device-backed DAST over ADB when --validation-mode includes dynamic: device "
+                "posture, launch/logcat analysis, storage review, intent probes, TLS behaviour and "
+                "Frida readiness. Enabled by default."
+            ),
+        )
+        parser.add_argument(
+            "--no-adb-dast",
+            dest="adb_dast",
+            action="store_false",
+            help="Skip the ADB DAST stage.",
+        )
+        parser.add_argument(
+            "--dast-install-package",
+            dest="dast_install_package",
+            action="store_true",
+            default=False,
+            help="Allow the DAST stage to install the APK under test on the connected device (changes the device).",
+        )
+        parser.add_argument(
+            "--dast-execute-frida",
+            dest="dast_execute_frida",
+            action="store_true",
+            default=False,
+            help=(
+                "Allow the DAST stage to attach Frida and load the generated integrity-bypass script. "
+                "This executes the target, so it is opt-in."
+            ),
+        )
+        parser.add_argument(
+            "--frida-evidence-only",
+            dest="frida_evidence_only",
+            action="store_true",
+            default=False,
+            help="Generate the Frida script from detected controls only, without the universal hook families.",
         )
 
     @staticmethod
@@ -378,9 +459,19 @@ class InteractionHandler:
         parser.add_argument(
             "-a",
             "--action",
-            choices=["scan", "resume", "attack-paths"],
+            choices=["scan", "resume", "ports", "enum", "techniques", "credentials", "attack-paths"],
             required=True,
-            help="Mode of the internal PT (scan | resume | attack-paths)",
+            help=(
+                "Mode of the internal PT:\n"
+                "  scan          ICMP+ARP+TCP+UDP host discovery\n"
+                "  resume        continue an interrupted scan\n"
+                "  ports         service/version inventory of the live hosts (nmap)\n"
+                "  enum          unauthenticated checks (LLMNR/NBT-NS/mDNS, SNMP,\n"
+                "                DNS zone transfer, Kerberos user enumeration)\n"
+                "  techniques    AD technique collection via NetExec (kerberoasting,\n"
+                "                AS-REP roasting, delegation, shares, relay candidates)\n"
+                "  attack-paths  rank lateral-movement paths from Nmap/VA output"
+            ),
         )
         # Keep parser import-light by querying interfaces directly from netifaces.
         interface_choices = []
@@ -463,6 +554,102 @@ class InteractionHandler:
                 "attack-path analysis. Use with -a attack-paths."
             ),
         )
+        # ── ports / enum / techniques (steps added after the original scan-only
+        # flow; all read-only, so none of them changes the estate) ───────────
+        mode_group.add_argument(
+            "--full-range",
+            action="store_true",
+            help=(
+                "Scan all 65535 TCP ports instead of the top 1000. Use with -a ports. "
+                "Proportionally slower; results are written per chunk either way."
+            ),
+        )
+        mode_group.add_argument(
+            "--expected-ports",
+            type=int,
+            nargs="+",
+            default=None,
+            help=(
+                "Ports that are expected to be open (the agreed baseline). Anything "
+                "open outside this set is reported as exposure drift. Use with -a ports."
+            ),
+        )
+        mode_group.add_argument(
+            "--zone",
+            help="DNS zone to test for an AXFR. Use with -a enum.",
+        )
+        mode_group.add_argument(
+            "--nameservers",
+            nargs="+",
+            help="Nameservers to attempt the zone transfer against. Use with -a enum.",
+        )
+        mode_group.add_argument(
+            "--realm",
+            help="Kerberos realm for unauthenticated user enumeration. Use with -a enum.",
+        )
+        mode_group.add_argument(
+            "--dc",
+            dest="dc_host",
+            help="Domain controller IP for Kerberos user enumeration. Use with -a enum.",
+        )
+        mode_group.add_argument(
+            "--users",
+            help=(
+                "Candidate username list (one per line) for unauthenticated Kerberos "
+                "enumeration. Use with -a enum."
+            ),
+        )
+        mode_group.add_argument(
+            "--techniques",
+            nargs="+",
+            choices=[item.name for item in TECHNIQUE_CHOICES] or None,
+            help=(
+                "AD techniques to run. Defaults to the credential-free ones "
+                "(asreproast, smb_signing_audit). Use with -a techniques."
+            ),
+        )
+        mode_group.add_argument(
+            "--targets",
+            nargs="+",
+            help="Target hosts for -a techniques (defaults to the live hosts on file).",
+        )
+        mode_group.add_argument(
+            "-u",
+            "--username",
+            help="Username for techniques that need an authenticated account.",
+        )
+        mode_group.add_argument(
+            "-p",
+            "--password",
+            help="Password for techniques that need an authenticated account.",
+        )
+        mode_group.add_argument(
+            "--domain",
+            help="Active Directory domain for -a techniques.",
+        )
+        mode_group.add_argument(
+            "--protocol",
+            choices=["smb", "winrm", "ldap", "rdp", "ssh"],
+            help=(
+                "Protocol for credential replay (default smb). Previously hardcoded "
+                "to smb while the module advertised all five."
+            ),
+        )
+        mode_group.add_argument(
+            "--allow-secret-dumping",
+            action="store_true",
+            help=(
+                "Permit wholesale secret-lifting techniques (ntds_dump, laps_read). "
+                "Off by default; these lift every credential on the target."
+            ),
+        )
+        mode_group.add_argument(
+            "--creds-file",
+            help=(
+                "Username:password list to replay against the targets. Use with "
+                "-a credentials."
+            ),
+        )
 
     # Handlers for each module
 
@@ -482,6 +669,15 @@ class InteractionHandler:
         package_name = str(getattr(args, "package_name", "") or "").strip()
         auth_flow_file = str(getattr(args, "auth_flow_file", "") or "").strip()
         mitm_proxy_file = str(getattr(args, "mitm_proxy_file", "") or "").strip()
+        # Binary-analysis and DAST switches travel with every mobile dispatch so the
+        # per-app loop and the single-app path stay identical.
+        analysis_options = {
+            "rea_binary_analysis": bool(getattr(args, "rea_binary_analysis", True)),
+            "adb_dast": bool(getattr(args, "adb_dast", True)),
+            "dast_install_package": bool(getattr(args, "dast_install_package", False)),
+            "dast_execute_frida": bool(getattr(args, "dast_execute_frida", False)),
+            "frida_evidence_only": bool(getattr(args, "frida_evidence_only", False)),
+        }
 
         # CLI behavior: if directory is provided, scan all APK/IPA files by default.
         if self.validator.check_folder_exists(path):
@@ -521,6 +717,7 @@ class InteractionHandler:
                     "package_name": package_name,
                     "auth_flow_file": auth_flow_file,
                     "mitm_proxy_file": mitm_proxy_file,
+                    **analysis_options,
                     "full_path": app["full_path"],
                     "filename": app["filename"],
                 }
@@ -539,6 +736,7 @@ class InteractionHandler:
                 "package_name": package_name,
                 "auth_flow_file": auth_flow_file,
                 "mitm_proxy_file": mitm_proxy_file,
+                **analysis_options,
                 "source_path": path,
                 "applications": applications,
             }
@@ -564,6 +762,7 @@ class InteractionHandler:
             "package_name": package_name,
             "auth_flow_file": auth_flow_file,
             "mitm_proxy_file": mitm_proxy_file,
+            **analysis_options,
             "full_path": path,
             "filename": os.path.basename(path),
         }
@@ -571,17 +770,32 @@ class InteractionHandler:
     def handle_external_arguments(self, args, module):
         """Handle External arguments"""
         from utils.external.external_constants import DEFAULT_PHASES, SAFE_OPERATOR_TAG_DEFAULT
+        from utils.external.targeted import DEFAULT_TARGETED_PHASES
 
-        domain = normalize_domain(args.domain)
-        if not self.validator.validate_domain(domain):
+        raw_targets = str(getattr(args, "targets", "") or "").strip()
+        targets = [item.strip() for item in raw_targets.split(",") if item.strip()]
+        origin = str(getattr(args, "origin", "") or "").strip()
+        raw_domain = str(getattr(args, "domain", "") or "").strip()
+
+        if not targets and not raw_domain:
             raise ModuleArgumentError(
-                f"Domain {args.domain} is not valid. Ensure it is a valid domain name"
+                "External assessment requires either a domain (-d example.com) or explicit "
+                "endpoints (--targets https://api.example.com,...)."
             )
 
+        domain = ""
+        if raw_domain:
+            domain = normalize_domain(raw_domain)
+            if not self.validator.validate_domain(domain):
+                raise ModuleArgumentError(
+                    f"Domain {args.domain} is not valid. Ensure it is a valid domain name"
+                )
+
+        default_phases = DEFAULT_TARGETED_PHASES if targets and not domain else DEFAULT_PHASES
         requested_phases = parse_phase_selection(
             raw_phases=args.phases,
-            default_phases=DEFAULT_PHASES,
-            valid_phases=DEFAULT_PHASES,
+            default_phases=default_phases,
+            valid_phases=tuple(dict.fromkeys((*DEFAULT_PHASES, *DEFAULT_TARGETED_PHASES))),
         )
 
         safe_mode = bool(getattr(args, "safe_mode", False))
@@ -590,6 +804,28 @@ class InteractionHandler:
             operator_tag=getattr(args, "operator_tag", ""),
             default_tag=SAFE_OPERATOR_TAG_DEFAULT,
         )
+
+        if targets:
+            focus_tags = [
+                item.strip()
+                for item in str(getattr(args, "focus_tags", "") or "").split(",")
+                if item.strip()
+            ]
+            self._emit_status(
+                f"Running Targeted External Assessment against {len(targets)} endpoint(s) "
+                f"(phases: {', '.join(requested_phases)}, safe_mode={safe_mode})"
+            )
+            payload = {
+                "module": module,
+                "targets": targets,
+                "origin": origin,
+                "phases": requested_phases,
+                "safe_mode": safe_mode,
+                "operator_tag": operator_tag,
+            }
+            if focus_tags:
+                payload["focus_tags"] = focus_tags
+            return payload
 
         self._emit_status(
             f"Running External Assessment on {domain} domain "
@@ -743,7 +979,96 @@ class InteractionHandler:
                 "output": output,
                 "interface": interface
             }
-        elif action == "resume":
+        if action == "ports":
+            expected = list(getattr(args, "expected_ports", None) or [])
+            if not interface:
+                raise ValueError(
+                    "No network interface provided. Use -I/--interface explicitly "
+                    "(needed to resolve the interface's own subnet for ARP)."
+                )
+            self._emit_status("Running internal service inventory (nmap)")
+            return {
+                "module": module,
+                "action": action,
+                "subnet": args.ip,
+                "output": args.output,
+                "interface": interface,
+                "full_range": bool(getattr(args, "full_range", False)),
+                "expected_ports": expected,
+            }
+
+        if action == "enum":
+            users_file = str(getattr(args, "users", "") or "").strip()
+            if users_file and not self.validator.isfile_and_exists(users_file):
+                raise ValueError(f"File {users_file} does not exist")
+            zone = str(getattr(args, "zone", "") or "").strip()
+            nameservers = list(getattr(args, "nameservers", None) or [])
+            realm = str(getattr(args, "realm", "") or "").strip()
+            dc_host = str(getattr(args, "dc_host", "") or "").strip()
+            if realm and not dc_host:
+                raise ValueError("--realm requires --dc (the domain controller to ask).")
+            self._emit_status("Running unauthenticated enumeration checks")
+            return {
+                "module": module,
+                "action": action,
+                "subnet": args.ip,
+                "output": args.output,
+                "interface": interface,
+                "zone": zone,
+                "nameservers": nameservers,
+                "realm": realm,
+                "dc_host": dc_host,
+                "users_file": users_file,
+            }
+
+        if action == "techniques":
+            techniques = list(getattr(args, "techniques", None) or [])
+            targets = list(getattr(args, "targets", None) or [])
+            if not targets and not args.ip:
+                raise ValueError(
+                    "For techniques mode, provide --targets (host list) or --ip with "
+                    "a subnet to take the live hosts from."
+                )
+            self._emit_status(
+                f"Running AD technique collection ({len(techniques) or 'default'} technique(s))"
+            )
+            return {
+                "module": module,
+                "action": action,
+                "subnet": args.ip,
+                "output": args.output,
+                "interface": interface,
+                "techniques": techniques,
+                "targets": targets,
+                "domain": str(getattr(args, "domain", "") or "").strip(),
+                "username": str(getattr(args, "username", "") or "").strip(),
+                "password": str(getattr(args, "password", "") or "").strip(),
+                "users_file": str(getattr(args, "users", "") or "").strip(),
+                "allow_secret_dumping": bool(getattr(args, "allow_secret_dumping", False)),
+                "protocol": str(getattr(args, "protocol", "") or "").strip(),
+            }
+
+        if action == "credentials":
+            creds_file = str(getattr(args, "creds_file", "") or "").strip()
+            if not creds_file:
+                raise ValueError("For credentials mode, --creds-file is required")
+            if not self.validator.isfile_and_exists(creds_file):
+                raise ValueError(f"File {creds_file} does not exist")
+            protocol = str(getattr(args, "protocol", "") or "smb").strip().lower()
+            self._emit_status(f"Replaying credentials over {protocol}")
+            return {
+                "module": module,
+                "action": action,
+                "subnet": args.ip,
+                "output": args.output,
+                "interface": interface,
+                "creds_file": creds_file,
+                "targets": list(getattr(args, "targets", None) or []),
+                "domain": str(getattr(args, "domain", "") or "").strip(),
+                "protocol": protocol,
+            }
+
+        if action == "resume":
             # Resume scan
             resume_file = args.resume
             mask = args.mask

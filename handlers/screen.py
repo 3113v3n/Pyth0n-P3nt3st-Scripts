@@ -16,6 +16,7 @@ from typing import Any
 
 from utils.shared.langfuse_telemetry import get_telemetry
 from utils.shared.loader import Loader
+from utils.shared.tui_layout import field_label_from_prompt, option_label_from_prompt
 
 from .messages import DisplayHandler
 from .navigation import BackToPreviousMenu, check_navigation_command, sanitize_dialog_input
@@ -41,6 +42,22 @@ class ScreenHandler(DisplayHandler):
     _ansi_escape_re = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
     _output_transcript: list[str] = []
     _transcript_lock = threading.RLock()
+    #: flow position every screen inherits, so the frame header can show where the
+    #: operator is instead of the generic surface name
+    _breadcrumb: tuple[str, ...] = ()
+
+    @classmethod
+    def set_breadcrumb_context(cls, *segments: str) -> None:
+        """Record the flow position, e.g. ``set_breadcrumb_context("En3L", "Internal")``."""
+        cls._breadcrumb = tuple(str(segment).strip() for segment in segments if str(segment).strip())
+
+    @classmethod
+    def clear_breadcrumb_context(cls) -> None:
+        cls._breadcrumb = ()
+
+    @classmethod
+    def breadcrumb_context(cls) -> str:
+        return " › ".join(cls._breadcrumb) or "En3L"
 
     def __init__(self):
         super().__init__()
@@ -165,7 +182,8 @@ class ScreenHandler(DisplayHandler):
             prompt=sanitize_dialog_input(menu_selection) or check_range_string,
             options=tui_options,
             footer="↑/↓ or j/k navigate • number keys jump • Enter selects • Esc goes back",
-            subtitle="Choose an item from the active workflow with a richer OpenTUI selector",
+            section_label=option_label_from_prompt(menu_selection),
+            breadcrumb=ScreenHandler.breadcrumb_context(),
             cancel_raises=BackToPreviousMenu,
         )
         if selected is None:
@@ -425,7 +443,9 @@ class ScreenHandler(DisplayHandler):
             prompt=sanitize_dialog_input(prompt) or prompt,
             options=tui_options,
             footer=footer,
-            subtitle="Use the selector to review descriptions before committing to a branch in the workflow",
+            # the section names the question, the header shows the flow position
+            section_label=option_label_from_prompt(prompt),
+            breadcrumb=ScreenHandler.breadcrumb_context(),
             cancel_raises=BackToPreviousMenu,
         )
         if selected is None:
@@ -472,7 +492,8 @@ class ScreenHandler(DisplayHandler):
             options=tui_options,
             selected_values=tuple(str(value).strip().lower() for value in default_values if str(value).strip()),
             footer=footer,
-            subtitle="Toggle multiple workflow phases before continuing with the execution plan",
+            section_label=option_label_from_prompt(prompt),
+            breadcrumb=ScreenHandler.breadcrumb_context(),
             cancel_raises=BackToPreviousMenu,
         )
         if selected is None:
@@ -502,6 +523,8 @@ class ScreenHandler(DisplayHandler):
             prompt=prompt_text,
             subtitle=subtitle,
             footer=footer,
+            label=field_label_from_prompt(prompt_text),
+            breadcrumb=ScreenHandler.breadcrumb_context(),
             cancel_raises=BackToPreviousMenu,
         )
         if user_input is None:

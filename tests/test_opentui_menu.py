@@ -104,7 +104,11 @@ def test_build_menu_lines_highlights_selected_option_and_summary():
 
     assert any(line.startswith("✦ Main Menu") for line in lines)
     assert any("❯ [2] Mobile" in line for line in lines)
-    assert any("Selected: [2] Mobile" in line for line in lines)
+    # the status readout names the selection instead of "Selected: [2] Mobile"/"Ready → …"
+    assert any("selected: Mobile" in line for line in lines)
+    assert any("Choice 2 of 2" in line for line in lines)
+    for phrase in ("Selection Inspector", "Hotkeys", "Navigation", "Ready → "):
+        assert not any(phrase in line for line in lines), phrase
 
 
 def test_compute_text_viewer_state_allocates_most_space_to_content():

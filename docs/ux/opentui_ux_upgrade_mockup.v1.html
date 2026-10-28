@@ -1,0 +1,450 @@
+<!doctype html>
+<!-- v1 snapshot, reassembled from the sections preserved inside v2 after the first
+     v2 rebuild overwrote the original file. Content and layout are identical to the
+     reviewed v1 (64572 bytes); the trailing whitespace of one or two lines differs. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>En3L OpenTUI — UX upgrade proposal</title>
+<style>
+:root {
+  --bg:#070b12; --frame:#0b1018; --border:#1f2937; --muted:#7d8b9e; --ink:#c9d4e3;
+  --accent:#22d3ee; --success:#4ade80; --danger:#f87171; --warning:#fbbf24;
+  --mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+}
+* { box-sizing:border-box; }
+html { scroll-behavior:smooth; }
+body {
+  margin:0; background:var(--bg); color:var(--ink); font-family:var(--mono);
+  font-size:14px; line-height:1.55; -webkit-font-smoothing:antialiased;
+}
+.page { max-width:1720px; margin:0 auto; padding:40px 36px 80px; }
+header.hero { border-bottom:1px solid var(--border); padding-bottom:28px; margin-bottom:8px; }
+.eyebrow { color:var(--accent); font-size:12px; letter-spacing:.14em; text-transform:uppercase; }
+h1 { font-size:30px; line-height:1.2; margin:10px 0 12px; color:#f1f5f9; font-weight:650; letter-spacing:-.01em; }
+.lede { max-width:110ch; color:#a9b7c9; margin:0 0 18px; }
+.meta { display:flex; flex-wrap:wrap; gap:10px 22px; color:var(--muted); font-size:12.5px; }
+.meta b { color:var(--ink); font-weight:600; }
+nav.tabs {
+  position:sticky; top:0; z-index:20; display:flex; flex-wrap:wrap; gap:6px;
+  padding:12px 0; margin:0 0 12px; background:rgba(7,11,18,.92);
+  backdrop-filter:blur(8px); border-bottom:1px solid var(--border);
+}
+nav.tabs a {
+  color:#9fb0c6; text-decoration:none; font-size:12px; padding:5px 9px;
+  border:1px solid transparent; border-radius:6px; white-space:nowrap;
+}
+nav.tabs a:hover { color:#f1f5f9; border-color:var(--border); background:#0d1420; }
+section { padding:34px 0 8px; border-bottom:1px solid #121a27; }
+.sec-head { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; }
+h2 { font-size:19px; margin:0; color:#eef2f7; font-weight:600; letter-spacing:.01em; }
+.badge {
+  font-size:10.5px; letter-spacing:.12em; text-transform:uppercase; color:var(--accent);
+  border:1px solid #164e63; background:#082f3a; border-radius:999px; padding:2px 9px;
+}
+h3 { font-size:11.5px; letter-spacing:.12em; text-transform:uppercase; color:var(--muted); margin:22px 0 10px; font-weight:600; }
+.why ul, .changes ul { margin:0; padding:0; list-style:none; }
+.why li { position:relative; padding-left:18px; margin:5px 0; color:#b7c3d2; }
+.why li::before { content:"!"; position:absolute; left:0; color:var(--warning); font-weight:700; }
+.changes li { position:relative; padding-left:18px; margin:5px 0; color:#a9b7c9; }
+.changes li::before { content:"→"; position:absolute; left:0; color:var(--accent); }
+.frames { display:grid; grid-template-columns:repeat(auto-fit,minmax(540px,1fr)); gap:20px; margin:18px 0 6px; }
+figure { margin:0; }
+figcaption { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); margin-bottom:7px; }
+pre.term {
+  margin:0; background:var(--frame); border:1px solid var(--border); border-radius:10px;
+  padding:14px 16px; overflow-x:auto; font-family:var(--mono); font-size:12.5px;
+  line-height:1.42; white-space:pre; color:var(--ink);
+  box-shadow:0 1px 0 rgba(255,255,255,.02) inset, 0 12px 30px rgba(0,0,0,.28);
+}
+.b { color:#2a3444; }
+.ink { color:#c9d4e3; }
+.mut { color:#7d8b9e; }
+.acc { color:#22d3ee; }
+.ok { color:#4ade80; }
+.bad { color:#f87171; }
+.warn { color:#fbbf24; }
+.hi { color:#f1f5f9; font-weight:650; }
+.sys-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(420px,1fr)); gap:28px; }
+.swatches { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:8px; margin:8px 0 12px; }
+.sw { display:flex; align-items:center; gap:9px; border:1px solid var(--border); border-radius:7px; padding:7px 9px; background:#0d1420; }
+.chip { width:16px; height:16px; border-radius:4px; display:inline-block; border:1px solid rgba(255,255,255,.14); }
+.sw code { font-size:12px; color:var(--ink); }
+.sw small { color:var(--muted); font-size:11px; margin-left:auto; }
+.note { color:#8c9aae; font-size:12.5px; margin:0; }
+ul.rules li { margin:7px 0; color:#b7c3d2; }
+ul.rules b { color:#eef2f7; font-weight:600; }
+.plan ol { margin:0; padding-left:22px; color:#b7c3d2; }
+.plan li { margin:7px 0; }
+code { font-family:var(--mono); font-size:12.5px; color:#e2e8f0; background:#0d1420; border:1px solid var(--border); border-radius:4px; padding:1px 5px; }
+footer.foot { margin-top:34px; color:var(--muted); font-size:12px; }
+@media (max-width:760px) {
+  .page { padding:24px 16px 60px; }
+  h1 { font-size:23px; }
+  .frames { grid-template-columns:1fr; }
+  pre.term { font-size:11px; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+<header class="hero">
+  <div class="eyebrow">En3L · OpenTUI · UX review</div>
+  <h1>Terminal UI upgrade proposal</h1>
+  <p class="lede">I ran the real OpenTUI surfaces headlessly and captured what each module renders today. The frames below are the recommended layout for review — not wired into the code yet. Sample data is illustrative; structure and hierarchy are the point.</p>
+  <div class="meta">
+    <span><b>Surfaces reviewed:</b> menu, multi-select, text input, text viewer, agent, network scan, task</span>
+    <span><b>Captured:</b> 130×42 and 80×24</span>
+    <span><b>Hard failures at 80×24:</b> clipping, border collisions, footer overlap</span>
+  </div>
+</header>
+<nav class="tabs"><a href="#menu">Module selection</a><a href="#internal">Internal</a><a href="#agent">Agent</a><a href="#external">External</a><a href="#mobile">Mobile</a><a href="#va">Vulnerability</a><a href="#password">Password</a><a href="#shared">Shared surfaces</a><a href="#system">Design system</a></nav>
+<main>
+
+<section id="menu">
+  <div class="sec-head">
+    <h2>Module selection</h2><span class="badge">global</span>
+  </div>
+  <div class="why">
+    <h3>What the capture showed</h3>
+    <ul><li>At 80×24 only one option renders; the rest of the list is clipped.</li><li>Nested option cards collide with the Options container border (╰─│ … │─╯).</li><li>The Selection Inspector repeats the label and description already visible in the selected card.</li><li>Hotkeys and Navigation boxes repeat the footer instructions a third time.</li></ul>
+  </div>
+  <div class="frames"><figure><figcaption>Proposed — wide (100×24)</figcaption><pre class="term"><span class="b">┌─ EN3L · MODULE SELECTION ─────────────────────────────────────────────────── 6 modules   ? help ─┐</span>
+<span class="b">│</span><span class="ink">                                                                                                  </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> #   MODULE                      VIEW            SUMMARY                                          </span><span class="b">│</span>
+<span class="b">│</span><span class="acc"> › 1  Internal Network Scan     network_scan    Host discovery, resumable scans                   </span><span class="b">│</span>
+<span class="b">│</span><span class="ink">   2  En3L Agent                agent           Autonomous orchestration, tool budget             </span><span class="b">│</span>
+<span class="b">│</span><span class="ink">   3  External Recon            task            Recon, probing, screenshots, nuclei               </span><span class="b">│</span>
+<span class="b">│</span><span class="ink">   4  Mobile Static Analysis    task            APK/IPA triage, integrity, Frida                  </span><span class="b">│</span>
+<span class="b">│</span><span class="ink">   5  Vulnerability Analysis    task            Nessus and Rapid7 export reporting                </span><span class="b">│</span>
+<span class="b">│</span><span class="ink">   6  Password Testing          task            Wordlist generation, credentials                  </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> SELECTED                                                                                         </span><span class="b">│</span>
+<span class="b">│</span><span class="hi"> Internal Network Scan                                                                            </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> Resumable host discovery with subnet/interface context and live host panels.                     </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> Output → reports/internal/        Est. 2–20 min        Esc stops gracefully                      </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> ↑↓ move   / filter   1–6 jump   Enter run   ? help   q quit                                      </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────────────────────────────┘</span></pre></figure><figure><figcaption>Proposed — 80-col terminal (76×16)</figcaption><pre class="term"><span class="b">┌─ EN3L · MODULE SELECTION ──────────────────────────────────── 6 modules ─┐</span>
+<span class="b">│</span><span class="ink">                                                                          </span><span class="b">│</span>
+<span class="b">│</span><span class="acc"> › [1] Internal Network Scan     network_scan                             </span><span class="b">│</span>
+<span class="b">│</span><span class="ink">   [2] En3L Agent                agent                                    </span><span class="b">│</span>
+<span class="b">│</span><span class="ink">   [3] External Recon            task                                     </span><span class="b">│</span>
+<span class="b">│</span><span class="ink">   [4] Mobile Static Analysis    task                                     </span><span class="b">│</span>
+<span class="b">│</span><span class="ink">   [5] Vulnerability Analysis    task                                     </span><span class="b">│</span>
+<span class="b">│</span><span class="ink">   [6] Password Testing          task                                     </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="hi"> Internal Network Scan                                                    </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> Host discovery, resumable scans, subnet/interface context.               </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> Output → reports/internal/ · Est. 2–20 min                               </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> ↑↓ move  / filter  Enter run  ? help  q quit                             </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────┘</span></pre></figure></div>
+  <div class="changes">
+    <h3>What changes in code</h3>
+    <ul><li>Replace the nested option-card boxes with a single list; selection is one accent row.</li><li>Drop the duplicate inspector; show details once, under the list.</li><li>Keep key hints in the footer only; add / filter and ? help.</li><li>Budget height as header + list + details + footer; never let the last row overflow.</li></ul>
+  </div>
+</section>
+<section id="internal">
+  <div class="sec-head">
+    <h2>Internal network scan</h2><span class="badge">internal</span>
+  </div>
+  <div class="why">
+    <h3>What the capture showed</h3>
+    <ul><li>Unresponsive host text escapes its box at 80×24.</li><li>The footer overlaps the 'Last scanned IP' line.</li><li>The progress count truncates to 'Progress → 141/' mid-value.</li><li>Responsive/Unresponsive are separate boxes that steal width from the live view.</li></ul>
+  </div>
+  <div class="frames"><figure><figcaption>Proposed — wide (100×22)</figcaption><pre class="term"><span class="b">┌─ Internal Network Scan — 10.10.0.0/24 ────────────────────────────────────── SYN · eth0 · 00:88 ─┐</span>
+<span class="b">│</span><span class="ink">                                                                                                  </span><span class="b">│</span>
+<span class="b">│</span><span class="acc"> [██████████████············] </span><span class="hi">141/256</span><span class="ink"> hosts   </span><span class="ok">18 live</span><span class="ink"> · </span><span class="bad">123 no-response</span><span class="ink"> · ETA 01:12</span><span class="ink">               </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> LIVE HOSTS (18)                            </span><span class="b">│</span><span class="mut"> ACTIVITY</span><span class="ink">                                            </span><span class="b">│</span>
+<span class="b">│</span><span class="ok">●</span><span class="ink"> 10.10.0.1    gateway     22 80 443        </span><span class="b">│</span><span class="ink"> 141 probed · .141 last</span><span class="ink">                              </span><span class="b">│</span>
+<span class="b">│</span><span class="ok">●</span><span class="ink"> 10.10.0.12   web-01      22 80 443        </span><span class="b">│</span><span class="ink"> + 3 TLS certs expire &lt;14d</span><span class="ink">                           </span><span class="b">│</span>
+<span class="b">│</span><span class="ok">●</span><span class="ink"> 10.10.0.20   db-01       22 5432          </span><span class="b">│</span><span class="ink"> + ADB exposed on .36:5555</span><span class="ink">                           </span><span class="b">│</span>
+<span class="b">│</span><span class="ok">●</span><span class="ink"> 10.10.0.36   oneplus-6t  5555 8080        </span><span class="b">│</span><span class="ink"> </span><span class="ink">                                                    </span><span class="b">│</span>
+<span class="b">│</span><span class="ok">●</span><span class="ink"> 10.10.0.77   jump-host   22               </span><span class="b">│</span><span class="ink"> </span><span class="ink">                                                    </span><span class="b">│</span>
+<span class="b">│</span><span class="mut">○</span><span class="ink"> 10.10.0.130–133  no response              </span><span class="b">│</span><span class="ink"> </span><span class="ink">                                                    </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> Esc/q stop gracefully   ↑↓ scroll   f filter   Enter inspect host   ? help                       </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────────────────────────────┘</span></pre></figure><figure><figcaption>Proposed — 80-col terminal (76×15)</figcaption><pre class="term"><span class="b">┌─ Internal Network Scan — 10.10.0.0/24 ────────────── SYN · eth0 · 00:88 ─┐</span>
+<span class="b">│</span><span class="ink">                                                                          </span><span class="b">│</span>
+<span class="b">│</span><span class="acc"> [██████████████············] </span><span class="hi">141/256</span><span class="ink">  18 live · ETA 01:12</span><span class="ink">                </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="ok"> ● 10.10.0.1    gateway     22 80 443                                     </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> ● 10.10.0.12   web-01      22 80 443                                     </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> ● 10.10.0.20   db-01       22 5432                                       </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> ● 10.10.0.36   oneplus-6t  5555 8080                                     </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> ● 10.10.0.77   jump-host   22                                            </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> ○ 10.10.0.130–133  no response                                           </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> Esc stop   ↑↓ scroll   Enter inspect   ? help                            </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────┘</span></pre></figure></div>
+  <div class="changes">
+    <h3>What changes in code</h3>
+    <ul><li>One frame; summary strip on top with counts + ETA; hosts and activity share the body.</li><li>Counts replace the separate responsive/unresponsive boxes.</li><li>Truncate long values with … and keep the identifying tail; never clip a count.</li><li>At <100 cols, stack columns and drop the activity rail.</li></ul>
+  </div>
+</section>
+<section id="agent">
+  <div class="sec-head">
+    <h2>En3L agent</h2><span class="badge">agent</span>
+  </div>
+  <div class="why">
+    <h3>What the capture showed</h3>
+    <ul><li>Nested boxes clip the AI/Token Usage and Navigation panels.</li><li>Long values truncate mid-word ('3 admin surfaces foun...').</li><li>Status, transcript, budget, and help compete for the same visual weight.</li><li>The agent's own progress is buried under configuration metadata.</li></ul>
+  </div>
+  <div class="frames"><figure><figcaption>Proposed — wide (100×22)</figcaption><pre class="term"><span class="b">┌─ En3L Agent — KCB mobile banking ───────────────────────────────────── step 6/14 · 21.2k tokens ─┐</span>
+<span class="b">│</span><span class="ink">                                                                                                  </span><span class="b">│</span>
+<span class="b">│</span><span class="acc"> ▸ PLAN      scope: 10.10.0.0/24 · 41 endpoints · 3 auth portals                                  </span><span class="b">│</span>
+<span class="b">│</span><span class="acc"> ▸ RUN       http_probe — enumerating web endpoints                                               </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> ▸ ANALYSE   queued                                                                               </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> TRANSCRIPT                                             </span><span class="b">│</span><span class="mut"> TOOL  http_probe</span><span class="ink">                        </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> 14:02:11  GET https://portal.kcb.example/login → 200 (1.2s)                                      </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> 14:02:12  GET https://api.kcb.example/v1/health → 200 (0.4s)                                     </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> 14:02:14  POST https://api.kcb.example/v1/auth/token → 401 (0.7s)                                </span><span class="b">│</span>
+<span class="b">│</span><span class="warn"> 14:02:15  TLS portal.kcb.example cert expires in 12 days                                         </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> 14:02:16  3 admin surfaces found behind SSO                                                      </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> BUDGET  in 18,432 · out 2,741 · total 21,173      Esc/q stop after current step                  </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────────────────────────────┘</span></pre></figure><figure><figcaption>Proposed — 80-col terminal (76×15)</figcaption><pre class="term"><span class="b">┌─ En3L Agent — KCB mobile banking ───────────────────────── 6/14 · 21.2k ─┐</span>
+<span class="b">│</span><span class="ink">                                                                          </span><span class="b">│</span>
+<span class="b">│</span><span class="acc"> ▸ RUN  http_probe — enumerating web endpoints                            </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="ink"> 14:02:11 GET portal.../login → 200                                       </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> 14:02:12 GET api.../health → 200                                         </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> 14:02:14 POST api.../auth/token → 401                                    </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> 14:02:16 3 admin surfaces behind SSO                                     </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> Esc stop   ↑↓ scroll   t tools   ? help                                  </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────┘</span></pre></figure></div>
+  <div class="changes">
+    <h3>What changes in code</h3>
+    <ul><li>Transcript-first: the live output is the main pane; step/tool/token is one status rail.</li><li>Show phases as a 3-line plan tracker; no Navigation box.</li><li>One accent for running, muted for queued; red/amber only for failures/risks.</li><li>Truncate URLs from the middle (portal.../login), keep the host + path tail.</li></ul>
+  </div>
+</section>
+<section id="external">
+  <div class="sec-head">
+    <h2>External recon</h2><span class="badge">external</span>
+  </div>
+  <div class="why">
+    <h3>What the capture showed</h3>
+    <ul><li>Multi-select borders tear at 80×24 ('╰─╰─').</li><li>The selected-count line wraps awkwardly and clips to '2 item('.</li><li>The Selection Inspector repeats the current item already highlighted in the list.</li><li>No per-check cost/ETA, so the user cannot judge the plan.</li></ul>
+  </div>
+  <div class="frames"><figure><figcaption>Proposed — wide (100×18)</figcaption><pre class="term"><span class="b">┌─ External Recon — Checks ────────────────────────────────────── 5 checks · 2 selected · ~14 min ─┐</span>
+<span class="b">│</span><span class="ink">                                                                                                  </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> [x] 1  HTTP probe + tech fingerprint     fast     status, headers, stack                         </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> [ ] 2  Screenshot capture                fast     headless browser per host                      </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> [ ] 3  Subdomain takeover checks         medium   dangling CNAME / bucket                        </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> [ ] 4  Nuclei template sweep             slow     critical+high first                            </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> [x] 5  TLS audit                         fast     cipher, chain, expiry                          </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="hi"> SELECTED  HTTP probe + tech fingerprint · TLS audit                                              </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> Combined ETA 14 min · 3 checks skipped                                                           </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> ↑↓ move   Space toggle   a all   n none   Enter run   Esc cancel                                 </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────────────────────────────┘</span></pre></figure><figure><figcaption>Proposed — 80-col terminal (76×12)</figcaption><pre class="term"><span class="b">┌─ External Recon — Checks ────────────────────────────────────────── 2/5 ─┐</span>
+<span class="b">│</span><span class="ink">                                                                          </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> [x] 1 HTTP probe + tech fingerprint   fast                               </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> [ ] 2 Screenshot capture              fast                               </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> [ ] 3 Subdomain takeover checks       medium                             </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> [ ] 4 Nuclei template sweep           slow                               </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> [x] 5 TLS audit                       fast                               </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> Space toggle  a all  Enter run  Esc cancel                               </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────┘</span></pre></figure></div>
+  <div class="changes">
+    <h3>What changes in code</h3>
+    <ul><li>Checklist rows carry speed and a one-line description; selection is a single accent row.</li><li>Summary line shows selected checks and combined ETA.</li><li>Drop the duplicate inspector; keep a single selection summary.</li><li>Same task-view frame as Mobile for the run phase (shared component).</li></ul>
+  </div>
+</section>
+<section id="mobile">
+  <div class="sec-head">
+    <h2>Mobile static analysis</h2><span class="badge">mobile</span>
+  </div>
+  <div class="why">
+    <h3>What the capture showed</h3>
+    <ul><li>At 80×24 the 'AI / Token Usage' header renders but its contents vanish.</li><li>The footer overlaps the last activity line.</li><li>Progress truncates to 'Progress → 145/'.</li><li>Controls and findings are dumped as prose instead of a scannable split.</li></ul>
+  </div>
+  <div class="frames"><figure><figcaption>Proposed — wide (100×20)</figcaption><pre class="term"><span class="b">┌─ Mobile Static Analysis — com.kcb...mbp v1.5.6 ────────────────────────── mobile_static · 05:12 ─┐</span>
+<span class="b">│</span><span class="ink">                                                                                                  </span><span class="b">│</span>
+<span class="b">│</span><span class="acc"> [</span><span class="acc">██████████████████</span><span class="mut">··········</span><span class="acc">] </span><span class="hi">145/231</span><span class="ink"> controls   </span><span class="ok">62.8%</span><span class="ink"> · ETA 02:40</span><span class="ink">                              </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> CONTROLS                                     </span><span class="b">│</span><span class="mut"> FINDINGS</span><span class="ink">                                          </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> ✓</span><span class="ink"> anti-root checks (4 dexes)                  </span><span class="b">│</span><span class="ink"> critical 0 · </span><span class="bad">high 3</span><span class="ink">                              </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> ✓</span><span class="ink"> cert pinning config                         </span><span class="b">│</span><span class="ink"> medium 11 · low 22</span><span class="ink">                               </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> ✓</span><span class="ink"> attestation library                         </span><span class="b">│</span><span class="ink"> secrets 2 · URLs 109</span><span class="ink">                             </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> ✓</span><span class="ink"> Frida manifest (13 targets)                 </span><span class="b">│</span><span class="ink"> integrity 7 controls</span><span class="ink">                             </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> …</span><span class="mut"> decoding obfuscated smali strings           </span><span class="b">│</span><span class="ink"> </span><span class="ink">                                                 </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> Esc/q stop   ↑↓ scroll   Enter open finding   ? help                                             </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────────────────────────────┘</span></pre></figure><figure><figcaption>Proposed — 80-col terminal (76×14)</figcaption><pre class="term"><span class="b">┌─ Mobile Static Analysis — com.kcb...mbp ───────────────────────── 05:12 ─┐</span>
+<span class="b">│</span><span class="ink">                                                                          </span><span class="b">│</span>
+<span class="b">│</span><span class="acc"> [</span><span class="acc">██████████████████</span><span class="mut">··········</span><span class="acc">] </span><span class="hi">145/231</span><span class="ink">  62.8%</span><span class="ink">                            </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="ok"> ✓ anti-root checks (4 dexes)                                             </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> ✓ cert pinning config                                                    </span><span class="b">│</span>
+<span class="b">│</span><span class="ok"> ✓ attestation library                                                    </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> … decoding obfuscated smali strings                                      </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> Esc stop   Enter open   ? help                                           </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────┘</span></pre></figure></div>
+  <div class="changes">
+    <h3>What changes in code</h3>
+    <ul><li>Split body: controls progress left, findings summary right; stack at <100 cols.</li><li>Progress line: bar + processed/total + percent + ETA in one row.</li><li>Truncate long artefact names in the title, keep the version tail.</li><li>Finding severities are labeled counts, not color-only dots.</li></ul>
+  </div>
+</section>
+<section id="va">
+  <div class="sec-head">
+    <h2>Vulnerability analysis</h2><span class="badge">va</span>
+  </div>
+  <div class="why">
+    <h3>What the capture showed</h3>
+    <ul><li>The generic task layout gives Nessus parsing the same weight as a port sweep.</li><li>Severity distribution is not visible during parsing.</li><li>No indication of which hosts dominate the findings.</li><li>Footer and progress truncate the same way as the other task modules.</li></ul>
+  </div>
+  <div class="frames"><figure><figcaption>Proposed — wide (100×16)</figcaption><pre class="term"><span class="b">┌─ Vulnerability Analysis — nessus_export.nessus ─────────────────────────────── nessus · parsing ─┐</span>
+<span class="b">│</span><span class="ink">                                                                                                  </span><span class="b">│</span>
+<span class="b">│</span><span class="acc"> [</span><span class="acc">████████</span><span class="mut">····················</span><span class="acc">] </span><span class="hi">412/1,284</span><span class="ink"> findings   </span><span class="ok">32.1%</span><span class="ink"> · ETA 00:48</span><span class="ink">                            </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> SEVERITY  </span><span class="bad">critical 14</span><span class="ink"> · </span><span class="warn">high 96</span><span class="ink"> · </span><span class="ink">medium 211</span><span class="ink"> · </span><span class="mut">low 91</span><span class="ink">                                            </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> TOP HOSTS  10.10.0.12 web-01 (38) · 10.10.0.20 db-01 (27) · 10.10.0.1 gateway (19)               </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> PLUGINS    top 3 account for 41% of findings; 12 informational suppressed                        </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> Esc stop   Enter open finding   ? help                                                           </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────────────────────────────┘</span></pre></figure><figure><figcaption>Proposed — 80-col terminal (76×12)</figcaption><pre class="term"><span class="b">┌─ Vulnerability Analysis — nessus_export ─────────────────────── parsing ─┐</span>
+<span class="b">│</span><span class="ink">                                                                          </span><span class="b">│</span>
+<span class="b">│</span><span class="acc"> [</span><span class="acc">████████</span><span class="mut">····················</span><span class="acc">] </span><span class="hi">412/1,284</span><span class="ink">  32.1%</span><span class="ink">                          </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="bad"> critical 14</span><span class="ink"> · </span><span class="warn">high 96</span><span class="ink"> · </span><span class="ink">medium 211</span><span class="ink"> · </span><span class="mut">low 91</span><span class="ink">                              </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> 10.10.0.12 web-01 (38) · db-01 (27)                                      </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> Esc stop   Enter open   ? help                                           </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────┘</span></pre></figure></div>
+  <div class="changes">
+    <h3>What changes in code</h3>
+    <ul><li>Add a severity strip and top-host summary to the task view when parsing exports.</li><li>Keep the shared task frame; only the summary content changes.</li><li>Truncate plugin names, not counts; counts always render in full.</li><li>Informational findings are suppressed by default and stated explicitly.</li></ul>
+  </div>
+</section>
+<section id="password">
+  <div class="sec-head">
+    <h2>Password testing</h2><span class="badge">password</span>
+  </div>
+  <div class="why">
+    <h3>What the capture showed</h3>
+    <ul><li>A single progress bar hides hit count and lockout risk.</li><li>Recent attempts are shown as an undifferentiated log.</li><li>No per-user skip/stop control in the visible hints.</li><li>The footer repeats the stop hint already in the header.</li></ul>
+  </div>
+  <div class="frames"><figure><figcaption>Proposed — wide (100×18)</figcaption><pre class="term"><span class="b">┌─ Password Testing — 10.10.0.12:22 ──────────────────────────────────────── ssh · 3 users · 42/s ─┐</span>
+<span class="b">│</span><span class="ink">                                                                                                  </span><span class="b">│</span>
+<span class="b">│</span><span class="acc"> [</span><span class="acc">██████████</span><span class="mut">··················</span><span class="acc">] </span><span class="hi">1,284/4,096</span><span class="ink"> attempts   </span><span class="ok">31.3%</span><span class="ink"> · ETA 01:07</span><span class="ink">                          </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> HITS  </span><span class="ink">0</span><span class="ink">        </span><span class="mut">LOCKOUT RISK  </span><span class="ok">low</span><span class="ink">        </span><span class="mut">USERS  </span><span class="ink">root, admin, deploy</span><span class="ink">                               </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> RECENT ATTEMPTS                                                                                  </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> 10.10.0.12  root      ✗  password123                                                             </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> 10.10.0.12  admin     ✗  admin2024                                                               </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> 10.10.0.12  deploy    ✗  deploy!                                                                 </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> Esc/q stop   s skip user   ? help                                                                </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────────────────────────────┘</span></pre></figure><figure><figcaption>Proposed — 80-col terminal (76×12)</figcaption><pre class="term"><span class="b">┌─ Password Testing — 10.10.0.12:22 ──────────────────────────────── 42/s ─┐</span>
+<span class="b">│</span><span class="ink">                                                                          </span><span class="b">│</span>
+<span class="b">│</span><span class="acc"> [</span><span class="acc">██████████</span><span class="mut">··················</span><span class="acc">] </span><span class="hi">1,284/4,096</span><span class="ink">  31.3%</span><span class="ink">                        </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="ink"> HITS 0   LOCKOUT low                                                     </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> root, admin, deploy                                                      </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> ✗ root password123                                                       </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> ✗ admin admin2024                                                        </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> Esc stop   s skip   ? help                                               </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────┘</span></pre></figure></div>
+  <div class="changes">
+    <h3>What changes in code</h3>
+    <ul><li>Status strip: hits, lockout risk, users; attempts table below.</li><li>Add 's skip user' to the contextual key hints.</li><li>Attempts table keeps user + result columns aligned; truncate passwords.</li><li>One stop hint only, in the footer.</li></ul>
+  </div>
+</section>
+<section id="shared">
+  <div class="sec-head">
+    <h2>Shared surfaces — text viewer & help</h2><span class="badge">shared</span>
+  </div>
+  <div class="why">
+    <h3>What the capture showed</h3>
+    <ul><li>Text viewer repeats 'Final module summary' three times in the header.</li><li>Raw text dump with no section markers or summary strip.</li><li>Text input shows the same value in 'Input Buffer' and 'Input Inspector'.</li><li>Help is scattered across footer + Navigation boxes.</li></ul>
+  </div>
+  <div class="frames"><figure><figcaption>Text viewer — wide (100×20)</figcaption><pre class="term"><span class="b">┌─ Internal Network Scan — Summary ────────────────────────────────────────────── 16 lines · 100% ─┐</span>
+<span class="b">│</span><span class="ink">                                                                                                  </span><span class="b">│</span>
+<span class="b">│</span><span class="hi"> 18 responsive</span><span class="ink"> / </span><span class="mut">123 no-response</span><span class="ink"> / </span><span class="ink">256 total</span><span class="ink"> · </span><span class="ink">88.2s</span><span class="ink"> · </span><span class="ink">SYN</span><span class="ink"> · </span><span class="ink">eth0</span><span class="ink">                                 </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> SCAN SUMMARY                                                                                     </span><span class="b">│</span>
+<span class="b">│</span><span class="ink">   10.10.0.1    gateway     22 80 443                                                             </span><span class="b">│</span>
+<span class="b">│</span><span class="ink">   10.10.0.12   web-01      22 80 443                                                             </span><span class="b">│</span>
+<span class="b">│</span><span class="ink">   10.10.0.20   db-01       22 5432                                                               </span><span class="b">│</span>
+<span class="b">│</span><span class="warn">   10.10.0.36   oneplus-6t  5555 8080   ADB exposed                                               </span><span class="b">│</span>
+<span class="b">│</span><span class="ink">   10.10.0.77   jump-host   22                                                                    </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> NOTES                                                                                            </span><span class="b">│</span>
+<span class="b">│</span><span class="warn">   • 3 hosts expose TLS certificates expiring within 14 days                                      </span><span class="b">│</span>
+<span class="b">│</span><span class="warn">   • gateway accepts password auth over SSH                                                       </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> ↑↓ scroll   PgUp/PgDn page   / search   s save   Esc close                                       </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────────────────────────────┘</span></pre></figure><figure><figcaption>Text viewer — 80-col (76×14)</figcaption><pre class="term"><span class="b">┌─ Internal Network Scan — Summary ───────────────────────────────── 100% ─┐</span>
+<span class="b">│</span><span class="ink">                                                                          </span><span class="b">│</span>
+<span class="b">│</span><span class="hi"> 18 responsive</span><span class="ink"> / </span><span class="mut">123 down</span><span class="ink"> · 88.2s · SYN</span><span class="ink">                                   </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> SCAN SUMMARY                                                             </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> 10.10.0.1   gateway   22 80 443                                          </span><span class="b">│</span>
+<span class="b">│</span><span class="ink"> 10.10.0.12  web-01    22 80 443                                          </span><span class="b">│</span>
+<span class="b">│</span><span class="warn"> 10.10.0.36  oneplus   5555 ADB                                           </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> NOTES                                                                    </span><span class="b">│</span>
+<span class="b">│</span><span class="warn"> • 3 TLS certs expire &lt;14d                                                </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> ↑↓ scroll  / search  Esc close                                           </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────┘</span></pre></figure><figure><figcaption>Help overlay — wide (100×12)</figcaption><pre class="term"><span class="b">┌─ Help — keys for this screen ─────────────────────────────────────────────────────── Esc closes ─┐</span>
+<span class="b">│</span><span class="ink">                                                                                                  </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> MOVE        ↑↓ or j/k          JUMP      1–9, Home/End                                           </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> SELECT      Space toggle        ALL       a select all · n none                                  </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> RUN         Enter              BACK      Esc (never destructive)                                 </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> FILTER      /  type to narrow   SAVE      s (viewer only)                                        </span><span class="b">│</span>
+<span class="b">│</span><span class="mut"> STOP        Esc/q graceful stop; second Esc confirms hard stop                                   </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="ink"> Color is never the only signal: ● live  ○ down  ✓ done  ✗ failed                                 </span><span class="b">│</span>
+<span class="b">├──────────────────────────────────────────────────────────────────────────────────────────────────┤</span>
+<span class="b">│</span><span class="mut"> ? toggles this help   Esc closes                                                                 </span><span class="b">│</span>
+<span class="b">└──────────────────────────────────────────────────────────────────────────────────────────────────┘</span></pre></figure></div>
+  <div class="changes">
+    <h3>What changes in code</h3>
+    <ul><li>Text viewer: title once, summary strip, section labels, search and save in the footer.</li><li>Text input: one prompt line + inline validation + recent paths; no duplicate buffer/inspector.</li><li>A single '?' help overlay replaces the repeated Navigation boxes.</li><li>All surfaces share one frame, one palette, and one key-hint convention.</li></ul>
+  </div>
+</section>
+<section id="system">
+  <div class="sec-head"><h2>Design system for the upgrade</h2><span class="badge">apply to all modules</span></div>
+  <div class="sys-grid">
+    <div>
+      <h3>Palette</h3>
+      <div class="swatches"><div class="sw"><span class="chip" style="background:#070b12"></span><code>bg</code><small>#070b12</small></div><div class="sw"><span class="chip" style="background:#0b1018"></span><code>frame</code><small>#0b1018</small></div><div class="sw"><span class="chip" style="background:#1f2937"></span><code>border</code><small>#1f2937</small></div><div class="sw"><span class="chip" style="background:#7d8b9e"></span><code>muted</code><small>#7d8b9e</small></div><div class="sw"><span class="chip" style="background:#c9d4e3"></span><code>ink</code><small>#c9d4e3</small></div><div class="sw"><span class="chip" style="background:#22d3ee"></span><code>accent</code><small>#22d3ee</small></div><div class="sw"><span class="chip" style="background:#4ade80"></span><code>success</code><small>#4ade80</small></div><div class="sw"><span class="chip" style="background:#f87171"></span><code>danger</code><small>#f87171</small></div><div class="sw"><span class="chip" style="background:#fbbf24"></span><code>warning</code><small>#fbbf24</small></div></div>
+      <p class="note">One accent for active/running. Green/red/amber only where the state is semantic. Borders are neutral; no colored borders per panel.</p>
+    </div>
+    <div>
+      <h3>Layout rules</h3>
+      <ul class="rules">
+        <li><b>One frame per screen.</b> No boxes inside boxes. Sections are separated by a rule and an uppercase muted label.</li>
+        <li><b>Fixed chrome:</b> header (1–2 rows), body (flex), footer (1 row). Body heights are computed; children never draw over a border.</li>
+        <li><b>Responsive:</b> ≥100 cols = two columns; &lt;100 cols = stack and drop optional rails. Minimum supported 80×24.</li>
+        <li><b>Truncation:</b> middle-truncate URLs/paths with …, keep the identifying tail; never truncate counts or severities.</li>
+        <li><b>Key hints:</b> only keys valid in the current state, one row; <code>?</code> opens the full help overlay.</li>
+        <li><b>Accessibility:</b> glyph + label for every state (● live, ○ down, ✓ done, ✗ failed); honor <code>NO_COLOR</code>.</li>
+      </ul>
+    </div>
+  </div>
+  <div class="plan">
+    <h3>Implementation plan (after review)</h3>
+    <ol>
+      <li>Add <code>utils/shared/tui_layout.py</code>: height budgeting, middle-truncate, column fitting, and a single <code>frame()</code> builder.</li>
+      <li>Add <code>utils/shared/tui_palette.py</code>: the tokens above; no ad-hoc hex values in render functions.</li>
+      <li>Refactor each <code>_render_opentui_*</code> surface to use the builder; delete the nested Navigation/Hotkeys boxes.</li>
+      <li>Add golden-frame tests at 80×24, 100×30, and 130×42 asserting: every line equals terminal width, no border row contains text, no clipped counts, and every screen has a footer hint.</li>
+      <li>Keep the classic prompt fallback (<code>PENTEST_USE_OPENTUI=0</code>) untouched.</li>
+    </ol>
+  </div>
+</section>
+</main>
+<footer class="foot">Generated from a headless render of <code>handlers/opentui_menu.py</code>. Proposed frames are design targets; the implementation plan starts only after review.</footer>
+</div>
+</body>
+</html>

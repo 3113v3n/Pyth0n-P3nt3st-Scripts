@@ -60,6 +60,49 @@ class DisplayHandler(Bcolors):
                 print(message)
         cls._note_screen_output(message)
 
+    @classmethod
+    def flush_captured_output(cls, text: str) -> None:
+        """Print captured output that no viewer is going to render.
+
+        Streams suppressed module output were withheld from the terminal on the
+        promise that a TUI viewer would show them. When there is no viewer — the
+        OpenTUI surface is unavailable, the flow returned early, or the viewer
+        was never reached — that promise has to be honoured here instead, or the
+        run's entire output is discarded and the operator is left looking at a
+        cleared screen. Deliberately bypasses the suppression check: this is the
+        one path whose whole job is to put the text back on the terminal.
+        """
+        body = str(text or "")
+        if not body.strip():
+            return
+        print(body, flush=True)
+
+    @classmethod
+    def with_captured_output(cls, message: str) -> str:
+        """Append the run's captured output to a message about to be displayed.
+
+        Suppressed output exists only in the transcript, so an exit path that
+        shows just an error and moves on throws away everything the run did
+        before it failed — and leaves the operator on a blank screen. Folding the
+        transcript into the body that is about to be shown is what keeps it.
+
+        Only output that was actually withheld is folded in: when the terminal
+        was never suppressed the text already reached the operator, and repeating
+        it here would duplicate the whole run.
+        """
+        text = str(message or "").strip()
+        if not cls.terminal_output_captured():
+            return text
+        try:
+            from handlers.screen import ScreenHandler
+
+            transcript = ScreenHandler.consume_output_transcript()
+        except Exception:
+            return text
+        if not transcript:
+            return text
+        return f"{text}\n\n--- captured output ---\n{transcript}" if text else transcript
+
     @staticmethod
     def _format_message(
         prefix: str,

@@ -26,7 +26,7 @@ class UserHandler(UserFlowMixin, Config, ScreenHandler):
         "external": "Recon, screenshots, takeover checks, probing, ports, and nuclei phases",
         "va": "Nessus/Rapid7 import, filtering, and executive vulnerability reporting",
         "password": "Password list generation and credential testing against supported protocols",
-        "agent": "Autonomous AI agent — describe a target and let En3L orchestrate the assessment",
+        "agent": "Autonomous AI agent — describe the task once; En3L derives the modules and toolsets",
         "exit": "Close the framework",
         "help": "Show the quick-start guide and module usage examples",
     }
@@ -36,7 +36,7 @@ class UserHandler(UserFlowMixin, Config, ScreenHandler):
         "external": "External attack surface mapping",
         "va": "Report triage and vulnerability analysis",
         "password": "Credential and password workflows",
-        "agent": "AI-driven autonomous pentest orchestration",
+        "agent": "Prompt-driven autonomous orchestration",
         "exit": "Leave the framework",
         "help": "Operator quick-start",
     }
@@ -227,6 +227,13 @@ class UserHandler(UserFlowMixin, Config, ScreenHandler):
             if test_domain not in {"exit", "help"}:
                 self.update_output_directory(test_domain)
 
+            # Every screen inside the module inherits this, so the frame header
+            # reads "En3L › Internal" instead of repeating the surface name.
+            ScreenHandler.set_breadcrumb_context(
+                PROJECT_NAME,
+                self.MENU_META.get(test_domain, test_domain).split(" ")[0].strip() or test_domain.title(),
+            )
+
             handler = domain_handlers[test_domain]
             self.domain_variables = handler()
 
@@ -236,6 +243,7 @@ class UserHandler(UserFlowMixin, Config, ScreenHandler):
 
         except (BackToMainMenu, BackToPreviousMenu):
             self.domain_variables = ""
+            ScreenHandler.clear_breadcrumb_context()
             raise
         except Exception as error:
             error_msg = f"Error in {test_domain} domain: {str(error)}"

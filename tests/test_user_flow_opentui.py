@@ -153,73 +153,195 @@ def test_external_ui_handler_uses_prompt_for_choice_for_safe_mode(monkeypatch):
     assert any("safe mode" in prompt["prompt"].lower() for prompt in prompts)
 
 
-def test_agent_ui_handler_summarizes_enabled_modules_and_selected_backend(monkeypatch):
+def _agent_handler(monkeypatch, *, enabled=("mobile", "external", "va"), backend="anthropic", model="claude-opus-4-6"):
     handler = _FlowHarness()
-    prompts = []
-    captured_scope_prompt = {}
-    responses = iter(["anthropic", "claude-opus-4-6", "all"])
 
     class _CfgStub:
-        backend = "anthropic"
-        model = "claude-opus-4-6"
-        models = {"anthropic": "claude-opus-4-6"}
+        models = {backend: model}
+
+        def __init__(self):
+            self.backend = backend
+            self.model = model
 
         @staticmethod
         def is_module_enabled(module):
-            return module in {"mobile", "external", "va"}
+            return module in enabled
 
     monkeypatch.setattr("utils.shared.agent_config.AgentConfig.load", lambda: _CfgStub())
     monkeypatch.setattr(handler, "_agent_has_credentials", lambda backend: True)
+    # the plan comes from the request itself; the model pass is off unless a real
+    # backend is reachable, which it is not in a test
+    monkeypatch.setenv("PENTEST_AGENT_INTENT_MODEL", "0")
+    return handler
 
-    def fake_prompt_for_choice(**kwargs):
-        prompts.append(kwargs)
-        return next(responses)
+
+def test_agent_flow_asks_one_question_then_confirms_the_derived_plan(monkeypatch):
+    """The flaw: four selections, including a module picker, for one task."""
+    handler = _agent_handler(monkeypatch)
+    prompts: list[dict] = []
+    asked: list[str] = []
 
     def fake_get_user_input(prompt, default=None):
-        captured_scope_prompt["prompt"] = prompt
-        return "Assess example.com"
+        asked.append(prompt)
+        return "Statically assess the APK at /srv/samples/app.apk for exposed secrets"
 
-    monkeypatch.setattr(handler, "prompt_for_choice", fake_prompt_for_choice)
     monkeypatch.setattr(handler, "get_user_input", fake_get_user_input)
+    monkeypatch.setattr(handler, "prompt_for_choice", lambda **kwargs: prompts.append(kwargs) or "run")
 
     result = handler.agent_ui_handler()
 
-    assert "Enabled now: mobile, external, va." in prompts[2]["prompt"]
-    assert result["modules"] == ["mobile", "external", "va"]
-    assert "backend: anthropic" in captured_scope_prompt["prompt"]
-    assert "model: claude-opus-4-6" in captured_scope_prompt["prompt"]
+    # one free-text question, one confirmation — no backend, model or module menus
+    assert len(asked) == 1
+    assert len(prompts) == 1
+    assert "What should the agent do" in asked[0]
+    assert "backend anthropic" in asked[0]
+    assert "model claude-opus-4-6" in asked[0]
+    assert "Examples:" in asked[0]
+    assert "modules available:" in asked[0]
+
+    # the plan is derived from the request: an APK is mobile work, not a menu
+    assert result["modules"] == ["mobile"]
+    assert "run_mobile_assessment" in result["toolsets"]
+    assert result["scope"] == "Statically assess the APK at /srv/samples/app.apk for exposed secrets"
+    assert result["intent_source"] == "heuristic"
+    assert result["plan"]
+    assert result["backend"] == "anthropic"
+    assert result["model"] == "claude-opus-4-6"
 
 
-def test_agent_ui_handler_backend_choices_include_hermes_when_runtime_is_ready(monkeypatch):
-    handler = _FlowHarness()
-    prompts = []
-    responses = iter(["hermes", "hermes-agent", "all"])
+def test_agent_flow_never_asks_the_operator_to_pick_modules(monkeypatch):
+    handler = _agent_handler(monkeypatch)
+    prompts: list[dict] = []
+    monkeypatch.setattr(handler, "get_user_input", lambda prompt, default=None: "Host discovery on 10.10.0.0/24")
+    monkeypatch.setattr(handler, "prompt_for_choice", lambda **kwargs: prompts.append(kwargs) or "run")
 
-    class _CfgStub:
-        backend = "hermes"
-        model = "hermes-agent"
-        models = {"hermes": "hermes-agent"}
+    handler.agent_ui_handler()
 
-        @staticmethod
-        def is_module_enabled(module):
-            return module in {"mobile", "external"}
+    values = {choice["value"] for choice in prompts[0]["choices"]}
+    assert values == {"run", "edit", "backend"}
+    assert not values & {"all", "mobile", "internal", "external", "va", "password"}
+    assert "Which assessment modules" not in prompts[0]["prompt"]
 
-    monkeypatch.setattr("utils.shared.agent_config.AgentConfig.load", lambda: _CfgStub())
-    monkeypatch.setattr(handler, "_agent_has_credentials", lambda backend: True)
 
-    def fake_prompt_for_choice(**kwargs):
-        prompts.append(kwargs)
-        return next(responses)
-
-    monkeypatch.setattr(handler, "prompt_for_choice", fake_prompt_for_choice)
-    monkeypatch.setattr(handler, "get_user_input", lambda prompt, default=None: "Assess example.com")
+def test_agent_flow_confirmation_shows_modules_toolsets_and_targets(monkeypatch):
+    handler = _agent_handler(monkeypatch, enabled=("internal", "external"))
+    prompts: list[dict] = []
+    monkeypatch.setattr(
+        handler, "get_user_input", lambda prompt, default=None: "Assess 10.10.0.0/24 internally and example.com"
+    )
+    monkeypatch.setattr(handler, "prompt_for_choice", lambda **kwargs: prompts.append(kwargs) or "run")
 
     result = handler.agent_ui_handler()
 
-    backend_values = [choice["value"] for choice in prompts[0]["choices"]]
-    assert "hermes" in backend_values
+    prompt = prompts[0]["prompt"]
+    assert "Modules: internal, external" in prompt
+    assert "tools:" in prompt
+    assert "10.10.0.0/24" in prompt
+    assert prompts[0]["default"] == "run"
+    assert set(result["modules"]) == {"internal", "external"}
+
+
+def test_agent_flow_letting_the_request_be_edited_replans(monkeypatch):
+    handler = _agent_handler(monkeypatch)
+    requests = iter(["Assess the APK at /tmp/app.apk", "Recon example.com"])
+    decisions = iter(["edit", "run"])
+    prompts: list[dict] = []
+
+    monkeypatch.setattr(handler, "get_user_input", lambda prompt, default=None: next(requests))
+    monkeypatch.setattr(handler, "prompt_for_choice", lambda **kwargs: prompts.append(kwargs) or next(decisions))
+
+    result = handler.agent_ui_handler()
+
+    assert len(prompts) == 2
+    assert result["modules"] == ["external"]     # recomputed from the second request
+    assert "example.com" in result["scope"]
+
+
+def test_agent_flow_empty_request_is_asked_again(monkeypatch):
+    handler = _agent_handler(monkeypatch)
+    answers = iter(["", "   ", "Recon example.com"])
+    asked: list[str] = []
+
+    def fake_get_user_input(prompt, default=None):
+        asked.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr(handler, "get_user_input", fake_get_user_input)
+    monkeypatch.setattr(handler, "prompt_for_choice", lambda **kwargs: "run")
+    monkeypatch.setattr(handler, "print_error_message", lambda *args, **kwargs: None)
+
+    result = handler.agent_ui_handler()
+
+    assert len(asked) == 3
+    assert result["modules"] == ["external"]
+
+
+def test_agent_flow_backend_and_model_are_one_selection(monkeypatch):
+    handler = _agent_handler(monkeypatch)
+    prompts: list[dict] = []
+    decisions = iter(["backend", "hermes:hermes-agent", "run"])
+
+    monkeypatch.setattr(handler, "get_user_input", lambda prompt, default=None: "Recon example.com")
+    monkeypatch.setattr(handler, "prompt_for_choice", lambda **kwargs: prompts.append(kwargs) or next(decisions))
+    monkeypatch.setattr(handler, "_agent_hermes_ready", lambda: True)
+
+    result = handler.agent_ui_handler()
+
+    # the confirm screen, then a single backend+model screen (not two questions)
+    assert len(prompts) == 3
+    values = [choice["value"] for choice in prompts[1]["choices"]]
+    assert "hermes:hermes-agent" in values
+    assert any(value.startswith("anthropic:") for value in values)
     assert result["backend"] == "hermes"
     assert result["model"] == "hermes-agent"
+
+
+def test_agent_flow_module_picker_is_gone_from_the_backend_menu(monkeypatch):
+    handler = _agent_handler(monkeypatch)
+    monkeypatch.setattr(handler, "_agent_hermes_ready", lambda: True)
+    choices = handler._agent_backend_model_choices()
+
+    assert all(":" in choice["value"] for choice in choices)
+    hermes = next(choice for choice in choices if choice["value"] == "hermes:hermes-agent")
+    assert "independent agent" in hermes["label"]
+    assert "toolsets" in hermes["description"]
+
+
+def test_agent_flow_disabled_modules_are_never_planned(monkeypatch):
+    handler = _agent_handler(monkeypatch, enabled=("external",))
+    monkeypatch.setattr(handler, "get_user_input", lambda prompt, default=None: "Assess the APK at /tmp/app.apk and example.com")
+    monkeypatch.setattr(handler, "prompt_for_choice", lambda **kwargs: "run")
+
+    result = handler.agent_ui_handler()
+
+    assert result["modules"] == ["external"]
+    assert "run_mobile_assessment" not in result["toolsets"]
+
+
+def test_agent_flow_prints_the_plan_it_is_following(monkeypatch):
+    handler = _agent_handler(monkeypatch)
+    printed: list[str] = []
+    monkeypatch.setattr(handler, "get_user_input", lambda prompt, default=None: "Recon example.com")
+    monkeypatch.setattr(handler, "prompt_for_choice", lambda **kwargs: "run")
+    monkeypatch.setattr(handler, "print_info_message", lambda message: printed.append(str(message)))
+
+    handler.agent_ui_handler()
+
+    assert any("En3L Agent plan" in line for line in printed)
+
+
+def test_agent_flow_requires_credentials(monkeypatch):
+    handler = _agent_handler(monkeypatch)
+    monkeypatch.setattr(handler, "_agent_has_credentials", lambda backend: False)
+    monkeypatch.setattr(handler, "print_error_message", lambda *args, **kwargs: None)
+
+    from handlers.navigation import BackToMainMenu
+
+    try:
+        handler.agent_ui_handler()
+    except BackToMainMenu:
+        return
+    raise AssertionError("expected BackToMainMenu without credentials")
 
 
 def test_internal_ui_handler_attack_paths_collects_multiple_nmap_and_va_files(monkeypatch):

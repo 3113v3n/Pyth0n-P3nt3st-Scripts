@@ -172,3 +172,153 @@ def test_show_module_output_transcript_uses_tui_viewer(monkeypatch):
 
     assert harness.classes["user"].viewer_calls[0]["title"] == "Mobile Output"
     assert "Saved report" in harness.classes["user"].viewer_calls[0]["body"]
+
+
+# ── blank-screen regressions ────────────────────────────────────────────────
+# Captured output is withheld from the terminal on the promise that a viewer
+# will show it. Every exit path has to honour that promise, or the module's
+# entire output is discarded and the operator is left on a cleared screen.
+
+
+def test_package_failure_still_surfaces_captured_module_output(monkeypatch):
+    """A failed package install is a normal exit, not a licence to drop output."""
+    from handlers.messages import DisplayHandler
+
+    harness = _RuntimeHarness()
+    harness.check_packages = lambda test_domain: False
+    monkeypatch.setattr(harness, "_can_render_interactive_tui", lambda: True)
+    monkeypatch.setattr(harness, "_print_space_recovery_hint", lambda *a, **k: None)
+
+    def _emit(message, **kwargs):
+        # Mirrors the real handler: captured while the run is in flight.
+        DisplayHandler._emit_message(message)
+
+    harness.print_info_message = _emit
+
+    harness._run_interactive_module("internal", harness.classes["user"], 0.0)
+
+    bodies = [call["body"] for call in harness.classes["user"].viewer_calls]
+    assert any("Required packages are missing" in body for body in bodies), (
+        "the package-failure exit dropped the captured output, leaving a blank screen"
+    )
+
+
+def test_module_output_is_printed_when_no_tui_can_render_it(monkeypatch, capsys):
+    """No viewer available: print it rather than discard it."""
+    import handlers.screen as screen_module
+
+    harness = _RuntimeHarness()
+    monkeypatch.setattr(harness, "_can_render_interactive_tui", lambda: False)
+    # Precondition: this output really was withheld during the run.
+    harness._module_output_captured = True
+    screen_module.ScreenHandler.clear_output_transcript()
+    screen_module.ScreenHandler.note_output_rendered("Live hosts: 10.0.0.5")
+
+    harness._show_module_output_transcript("internal")
+
+    captured = capsys.readouterr()
+    assert "Live hosts: 10.0.0.5" in captured.out
+    assert screen_module.ScreenHandler.consume_output_transcript() == ""
+
+
+def test_module_output_is_printed_when_the_tui_has_no_viewer(monkeypatch, capsys):
+    """TUI nominally available but the handler offers no viewer: still print."""
+    import handlers.screen as screen_module
+
+    harness = _RuntimeHarness()
+    monkeypatch.setattr(harness, "_can_render_interactive_tui", lambda: True)
+    harness.classes["user"] = type("_NoViewer", (), {})()
+    harness._module_output_captured = True
+    screen_module.ScreenHandler.clear_output_transcript()
+    screen_module.ScreenHandler.note_output_rendered("Service inventory: 7 open ports")
+
+    harness._show_module_output_transcript("internal")
+
+    assert "Service inventory: 7 open ports" in capsys.readouterr().out
+
+
+def test_output_capture_is_not_enabled_without_a_render_surface(monkeypatch):
+    """Never suppress the terminal when nothing can show the transcript."""
+    from handlers.messages import DisplayHandler
+
+    harness = _RuntimeHarness()
+    monkeypatch.setattr(harness, "_can_render_interactive_tui", lambda: False)
+    DisplayHandler.set_stdout_suppressed(False)
+
+    harness._set_interactive_output_capture(True)
+
+    assert DisplayHandler.stdout_suppressed() is False
+
+
+def test_output_capture_is_enabled_when_a_viewer_exists(monkeypatch):
+    from handlers.messages import DisplayHandler
+
+    harness = _RuntimeHarness()
+    monkeypatch.setattr(harness, "_can_render_interactive_tui", lambda: True)
+
+    try:
+        harness._set_interactive_output_capture(True)
+        assert DisplayHandler.stdout_suppressed() is True
+    finally:
+        DisplayHandler.set_stdout_suppressed(False)
+
+
+def test_error_body_carries_the_captured_output(monkeypatch):
+    """An error exit must not throw away what the run printed before failing."""
+    import handlers.screen as screen_module
+
+    screen_module.ScreenHandler.clear_output_transcript()
+    screen_module.ScreenHandler.note_output_rendered("nmap: 22/tcp open ssh")
+    DisplayHandler.set_stdout_suppressed(True)
+    try:
+        body = DisplayHandler.with_captured_output("RuntimeError: boom")
+    finally:
+        DisplayHandler.set_stdout_suppressed(False)
+
+    assert "RuntimeError: boom" in body
+    assert "nmap: 22/tcp open ssh" in body
+    assert screen_module.ScreenHandler.consume_output_transcript() == ""
+
+
+def test_error_body_does_not_repeat_output_that_already_reached_the_terminal():
+    """No suppression means the text was already shown; do not show it twice."""
+    import handlers.screen as screen_module
+
+    screen_module.ScreenHandler.clear_output_transcript()
+    screen_module.ScreenHandler.note_output_rendered("Discovery: 1 live of 1")
+    DisplayHandler.set_stdout_suppressed(False)
+
+    assert DisplayHandler.with_captured_output("only the error") == "only the error"
+
+
+def test_error_body_is_unchanged_when_nothing_was_captured():
+    import handlers.screen as screen_module
+
+    screen_module.ScreenHandler.clear_output_transcript()
+    DisplayHandler.set_stdout_suppressed(True)
+    try:
+        assert DisplayHandler.with_captured_output("only the error") == "only the error"
+    finally:
+        DisplayHandler.set_stdout_suppressed(False)
+
+
+def test_flush_captured_output_ignores_blank_text(capsys):
+    DisplayHandler.flush_captured_output("   \n  ")
+
+    assert capsys.readouterr().out == ""
+
+
+def test_transcript_is_not_replayed_when_output_already_printed(monkeypatch, capsys):
+    """Live output must not be echoed a second time from the shadow transcript."""
+    import handlers.screen as screen_module
+
+    harness = _RuntimeHarness()
+    monkeypatch.setattr(harness, "_can_render_interactive_tui", lambda: False)
+    screen_module.ScreenHandler.clear_output_transcript()
+
+    harness._set_interactive_output_capture(True)
+    # The handler records a shadow copy even when it prints live.
+    screen_module.ScreenHandler.note_output_rendered("Discovery: 1 live of 1")
+    harness._show_module_output_transcript("internal")
+
+    assert capsys.readouterr().out == ""

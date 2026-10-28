@@ -10,6 +10,43 @@ from .validators import Validator
 from .view_modes import VIEW_MODE_NETWORK
 
 
+def token_usage_snapshot(ai_client: Any | None) -> dict[str, int]:
+    """Token usage an AI client reports, in the shape the surfaces render.
+
+    One helper for every progress snapshot: the modules used to hard-code zeros
+    here, so four modules spent tokens behind a counter that read 0.
+    """
+    empty = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    if ai_client is None or not hasattr(ai_client, "get_token_usage_snapshot"):
+        return empty
+    try:
+        usage = ai_client.get_token_usage_snapshot() or {}
+    except Exception:  # a broken client must not break the progress screen
+        return empty
+    input_tokens = int(usage.get("input_tokens", 0) or 0)
+    output_tokens = int(usage.get("output_tokens", 0) or 0)
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": int(usage.get("total_tokens", input_tokens + output_tokens) or 0),
+    }
+
+
+def model_name_from(ai_client: Any | None) -> str:
+    """The backend/model label for the usage rail, empty when unknown."""
+    if ai_client is None or not hasattr(ai_client, "get_runtime_summary_snapshot"):
+        return ""
+    try:
+        summary = ai_client.get_runtime_summary_snapshot() or {}
+    except Exception:
+        return ""
+    model = str(summary.get("model") or "").strip()
+    backend = str(summary.get("backend") or "").strip()
+    if model and backend:
+        return f"{model}"
+    return model or backend
+
+
 class ProgressBar(Validator):
     """Thread-safe internal scan progress tracker for OpenTUI displays."""
 
@@ -35,6 +72,7 @@ class ProgressBar(Validator):
             "total_tokens": 0,
         }
         self._lock = threading.Lock()
+        self._ai_client: Any | None = None
 
     def configure(self, *, mode: str, subnet: str, interface: str) -> None:
         with self._lock:
@@ -75,10 +113,20 @@ class ProgressBar(Validator):
             )
 
     def attach_ai_usage(self, ai_client: Any | None) -> None:
-        if ai_client is None or not hasattr(ai_client, "get_token_usage_snapshot"):
-            self.set_token_usage(0, 0)
+        """Mirror an AI client's token usage onto the bar's snapshot.
+
+        The internal sweep reports host counts; without this call the screen showed
+        a token counter that could only ever read zero.
+        """
+        self._ai_client = ai_client
+        self.refresh_ai_usage()
+
+    def refresh_ai_usage(self) -> None:
+        """Re-read the attached client, so the rail tracks the run instead of a
+        one-off copy taken before it started."""
+        if self._ai_client is None:
             return
-        usage = ai_client.get_token_usage_snapshot()
+        usage = token_usage_snapshot(self._ai_client)
         self.set_token_usage(
             input_tokens=int(usage.get("input_tokens", 0) or 0),
             output_tokens=int(usage.get("output_tokens", 0) or 0),
@@ -136,6 +184,7 @@ class ProgressBar(Validator):
             self.status_message = f"Scanned {ip} — marked {host_state}."
 
     def snapshot(self) -> dict[str, Any]:
+        self.refresh_ai_usage()
         with self._lock:
             elapsed = max(0.0, time.monotonic() - self.started_at)
             total_hosts = max(0, self.total_hosts)
@@ -155,6 +204,7 @@ class ProgressBar(Validator):
                 "recent_live": list(self.recent_live),
                 "recent_unresponsive": list(self.recent_unresponsive),
                 "token_usage": dict(self.token_usage),
+                "model": model_name_from(self._ai_client),
                 "progress_ratio": progress_ratio,
                 "elapsed_seconds": elapsed,
                 "finished": self.finished,

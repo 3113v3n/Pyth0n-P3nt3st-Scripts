@@ -753,3 +753,86 @@ def test_handle_password_operations_keeps_opentui_alive_with_progress_viewer(mon
     assert result["action"] == "test"
     assert captured["snapshot"] == {"status_message": "testing", "progress_ratio": 0.5}
     assert "10.0.0.1" in captured["prompt"]
+
+
+# --------------------------------------------------------------------------- #
+# follow-ups re-plan instead of freezing the entry modules
+# --------------------------------------------------------------------------- #
+
+
+class _AgentCfgStub:
+    def __init__(self, enabled=("mobile", "internal", "external", "va", "password")):
+        self._enabled = set(enabled)
+
+    def is_module_enabled(self, module):
+        return module in self._enabled
+
+
+class _AgentStub:
+    def __init__(self, enabled=("mobile", "internal", "external", "va", "password")):
+        self._cfg = _AgentCfgStub(enabled)
+
+
+def test_a_follow_up_that_moves_surface_replans_the_toolsets():
+    harness = _AssessmentHarness()
+
+    replanned = harness._replan_agent_scope(
+        "Recon example.com\nEnabled assessment modules: mobile.",
+        agent=_AgentStub(),
+    )
+
+    assert replanned is not None
+    new_scope, modules = replanned
+    assert modules == ["external"]
+    assert "Enabled assessment modules: external." in new_scope
+    assert "Enabled assessment modules: mobile." not in new_scope
+
+
+def test_a_follow_up_on_the_same_surface_leaves_the_plan_alone():
+    harness = _AssessmentHarness()
+    scope = "Mobile APK at /tmp/app.apk\nEnabled assessment modules: mobile."
+    assert harness._replan_agent_scope(scope, agent=_AgentStub()) is None
+
+
+def test_replanning_respects_the_modules_the_config_disables():
+    harness = _AssessmentHarness()
+    replanned = harness._replan_agent_scope(
+        "Host discovery on 10.10.0.0/24\nEnabled assessment modules: mobile.",
+        agent=_AgentStub(enabled=("mobile", "external")),
+    )
+    # the instruction describes internal work, which the config disables
+    assert replanned is not None
+    scope, modules = replanned
+    assert "internal" not in modules
+    assert "Enabled assessment modules: mobile, external." in scope
+
+
+def test_a_follow_up_that_names_nothing_new_falls_back_to_every_enabled_module():
+    harness = _AssessmentHarness()
+    replanned = harness._replan_agent_scope(
+        "carry on\nEnabled assessment modules: mobile.",
+        agent=_AgentStub(enabled=("mobile", "va")),
+    )
+    assert replanned is not None
+    _scope, modules = replanned
+    assert set(modules) == {"mobile", "va"}
+
+
+def test_module_hint_is_removed_before_it_is_recomposed():
+    stripped = FrameworkAssessmentMixin._strip_module_hint(
+        "Recon example.com\nEnabled assessment modules: mobile.\ntrailing note"
+    )
+    assert "Enabled assessment modules" not in stripped
+    assert "Recon example.com" in stripped
+    assert "trailing note" in stripped
+
+
+def test_replanning_never_raises_on_a_broken_agent():
+    harness = _AssessmentHarness()
+
+    class Broken:
+        @property
+        def _cfg(self):
+            raise RuntimeError("no config")
+
+    assert harness._replan_agent_scope("anything", agent=Broken()) is None
