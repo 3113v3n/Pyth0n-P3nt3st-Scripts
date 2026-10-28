@@ -83,9 +83,50 @@ def install_requirements_into_venv(
     requirements_file: Path,
     venv_dir: Path,
     stamp_filename: str = ".requirements.sha256",
-) -> None:
-    subprocess.run(
+) -> Path:
+    """Install the requirements file into *venv_dir* and return the log path.
+
+    pip's own output is captured rather than inherited: this runs while the
+    OpenTUI screens are live, and text written straight to the terminal survives
+    the renderer's incremental repaint — the "package installation" remnant left
+    on screen after a transition. The full log is kept on disk for the operator.
+    """
+    log_path = venv_dir / ".bootstrap-install.log"
+    completed = subprocess.run(
         [str(venv_python), "-m", "pip", "install", "-r", str(requirements_file)],
-        check=True,
+        check=False,
+        capture_output=True,
+        text=True,
     )
+    log_path.write_text(
+        "".join(
+            part
+            for part in (
+                f"$ {venv_python} -m pip install -r {requirements_file}\n",
+                completed.stdout or "",
+                completed.stderr or "",
+                f"exit code: {completed.returncode}\n",
+            )
+            if part
+        ),
+        encoding="utf-8",
+    )
+    if completed.returncode != 0:
+        tail = "\n".join(_log_tail(log_path))
+        raise subprocess.CalledProcessError(
+            completed.returncode,
+            completed.args,
+            output=completed.stdout,
+            stderr=f"{completed.stderr or ''}\n(install log: {log_path})\n{tail}",
+        )
     write_requirements_stamp(venv_dir, requirements_file, stamp_filename)
+    return log_path
+
+
+def _log_tail(log_path: Path, *, max_lines: int = 12) -> list[str]:
+    """The last few log lines, for an error message that names the real cause."""
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [line for line in lines if line.strip()][-max_lines:]

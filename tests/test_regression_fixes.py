@@ -364,6 +364,10 @@ def test_hermes_fallback_builds_argv_without_shell_quoting(monkeypatch):
     backend = HermesBackend.__new__(HermesBackend)
     backend._skill = "hermes-agent"
     backend._max_context = 8_000
+    # this test pins the one-shot CLI fallback (independent-agent mode drives the
+    # stream-json session instead)
+    backend._autonomous = False
+    backend._session_id = ""
     backend._init_token_counters()
 
     # Quotes and newlines are exactly what the old string+shlex path mangled.

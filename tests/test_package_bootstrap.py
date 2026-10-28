@@ -59,13 +59,19 @@ def test_install_requirements_into_venv_runs_pip_and_writes_stamp(tmp_path, monk
 
     calls = []
 
-    def fake_run(command, check):
-        calls.append((command, check))
-        return None
+    class Completed:
+        returncode = 0
+        stdout = "Successfully installed pytest\n"
+        stderr = ""
+        args = ["pip"]
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        return Completed()
 
     monkeypatch.setattr("handlers.package_bootstrap.subprocess.run", fake_run)
 
-    install_requirements_into_venv(venv_python, requirements_file, venv_dir)
+    log_path = install_requirements_into_venv(venv_python, requirements_file, venv_dir)
 
     assert calls == [([
         str(venv_python),
@@ -74,7 +80,10 @@ def test_install_requirements_into_venv_runs_pip_and_writes_stamp(tmp_path, monk
         "install",
         "-r",
         str(requirements_file),
-    ], True)]
+    ], {"check": False, "capture_output": True, "text": True})]
+    # capture_output: pip must not write to the terminal behind the TUI
+    assert calls[0][1]["capture_output"] is True
+    assert "Successfully installed pytest" in log_path.read_text(encoding="utf-8")
     assert requirements_stamp_matches(venv_dir, requirements_file) is True
 
 
@@ -106,7 +115,13 @@ def test_ensure_project_virtualenv_routes_bootstrap_message_to_transcript_when_s
     monkeypatch.delenv("PENTEST_SKIP_VENV_BOOTSTRAP", raising=False)
     monkeypatch.setattr("handlers.package_handler.resolve_bootstrap_paths", lambda **kwargs: paths)
     monkeypatch.setattr("handlers.package_handler.is_running_in_project_venv", lambda prefix, path: False)
-    monkeypatch.setattr("handlers.package_handler.subprocess.run", lambda *args, **kwargs: None)
+    class Completed:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+        args = ["stub"]
+
+    monkeypatch.setattr("handlers.package_handler.subprocess.run", lambda *args, **kwargs: Completed())
 
     ScreenHandler.clear_output_transcript()
     DisplayHandler.set_stdout_suppressed(True)

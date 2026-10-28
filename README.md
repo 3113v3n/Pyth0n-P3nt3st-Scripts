@@ -225,6 +225,53 @@ python main.py -M cli_args mobile \
 
 Decompiled/extracted app folders are retained under `.tmp/mobile-extraction/` for manual review.
 
+### Binary analysis (REA)
+
+Every APK/IPA scan also analyses the shipped package itself through REA
+(`rea-agents`, pinned, over MCP stdio): package member inventory, native library
+layout and mitigations, secrets recovered from the binaries, the integrity
+controls the app implements (root/emulator/debugger detection, hooking detection,
+attestation, signature checks, managed and native SSL pinning) and a generated
+Frida script that navigates those controls.
+
+```sh
+python main.py -M cli_args mobile -P app.apk                      # analysis on
+python main.py -M cli_args mobile -P app.apk --no-rea-binary-analysis
+python main.py -M cli_args mobile -P app.apk --frida-evidence-only  # hooks only for detected controls
+```
+
+Requires Node.js/npx on PATH. Missing engines do not fail the scan: the affected
+capability is recorded in the report (for example the JADX MCP JAR for Android
+class decoding, or REA's x86-64-only ELF layout profile, which falls back to
+objdump for the arm64/arm32 libraries Android usually ships).
+
+Artifacts written next to the other mobile reports:
+
+| file | contents |
+| --- | --- |
+| `*_rea_binary_analysis.json` | combined evidence: inventory, native libraries, secrets, controls, Frida manifest, limitations |
+| `*_binary_report.md` | the same findings as a readable report |
+| `*_binary_secrets.txt` | recovered credential-shaped values (masked) with file, length and fingerprint |
+| `*_frida_bypass.js` | generated integrity-bypass script with per-hook provenance and run commands |
+
+### Device DAST (ADB)
+
+With `--validation-mode dynamic` (or `both`) and a reachable Android device, the
+module runs device-backed DAST: device posture, launch and logcat analysis,
+plaintext-storage review, exported-activity intent probes, intercepted-TLS pinning
+behaviour and Frida readiness. Two actions change the device or execute the target
+and stay opt-in:
+
+```sh
+python main.py -M cli_args mobile -P app.apk \
+  --validation-mode both \
+  --device-target 192.168.1.50:5555 \
+  --dast-install-package --dast-execute-frida
+```
+
+See [docs/mobile_binary_analysis.md](docs/mobile_binary_analysis.md) for the
+evidence model, engine coverage and safety notes.
+
 ## Password Operations
 
 ![Password CLI options](images/docs/password_cli.png)
@@ -372,4 +419,37 @@ network layout. To verify this still holds after changes:
 ```bash
 PYTHONPATH=. python scripts/verify_module_progress_isolation.py
 ```
+
+## Assessment Integrity Gate
+
+A report is only as good as the chain between each published statement and the
+artifact that proves it. `scripts/verify_assessment_integrity.py` checks that
+chain mechanically, from `assessment_manifest.json` beside the assessment
+artifacts, and exits non-zero while anything is unproven:
+
+* a finding or claim with no existing, non-empty proof artifact;
+* a scanner credited with a result while its log is empty or missing (an unrun
+  scan and a clean scan are indistinguishable without it);
+* the statically assessed package version differing from the build the device
+  ran, with the mismatch undisclosed in the report;
+* a required check that was never addressed — silence is a violation, not a
+  pass, because the checks nobody mentions are exactly the ones that were
+  skipped;
+* a workbook missing its scope/methodology sheet, its next-actions surface or
+  its screens, or referencing evidence from a scratch/temp tree that will not
+  survive delivery.
+
+```bash
+# first time in an assessment dir: emit the coverage contract and fill it in
+PYTHONPATH=. python scripts/verify_assessment_integrity.py --assessment <dir> --write-template
+
+# gate the deliverable; writes assessment_integrity.json next to the artifacts
+PYTHONPATH=. python scripts/verify_assessment_integrity.py --assessment <dir>
+```
+
+The reasoning behind each violation lives in the `assessment-evidence-integrity`
+skill, which — with `apk-external-assessment-delivery` — is preloaded into the
+Hermes harness by default (`hermes.skills` in `config/agent.yaml`), so the agent
+runs the gate before publishing rather than being asked to remember a checklist.
+
 

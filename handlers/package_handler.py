@@ -304,13 +304,34 @@ class PackageHandler(Config, DisplayHandler, Commands):
 
         if not venv_dir.exists():
             cls._emit_message("[Bootstrap] First run detected. Creating project virtualenv...")
+            bootstrap_log = venv_dir / ".bootstrap-install.log"
             try:
-                subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+                # Capture stdout/stderr: the bootstrap runs while the TUI is on
+                # screen, and inherited pip output is what got left behind after
+                # a screen transition.
+                venv_dir.parent.mkdir(parents=True, exist_ok=True)
+                bootstrap_log.parent.mkdir(parents=True, exist_ok=True)
+                venv_result = subprocess.run(
+                    [sys.executable, "-m", "venv", str(venv_dir)],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                bootstrap_log.write_text(
+                    (venv_result.stdout or "") + (venv_result.stderr or ""),
+                    encoding="utf-8",
+                )
+                if venv_result.returncode != 0:
+                    raise subprocess.CalledProcessError(venv_result.returncode, venv_result.args)
                 if venv_python.exists():
-                    subprocess.run(
+                    pip_result = subprocess.run(
                         [str(venv_python), "-m", "pip", "install", "--upgrade", "pip", "setuptools", "wheel"],
                         check=False,
+                        capture_output=True,
+                        text=True,
                     )
+                    with bootstrap_log.open("a", encoding="utf-8") as log_file:
+                        log_file.write((pip_result.stdout or "") + (pip_result.stderr or ""))
                     if req_file.exists():
                         cls._emit_message(
                             "[Bootstrap] Installing Python requirements into project virtualenv..."
