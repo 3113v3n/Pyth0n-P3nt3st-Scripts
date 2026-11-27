@@ -47,16 +47,23 @@ def scan_single_file(
         result["skipped"] = True
         return result
 
-    if suffix in constants.BINARY_SKIP_EXTENSIONS and stat.st_size > constants.MAX_FILE_SIZE_BYTES:
-        result["skipped"] = True
-        return result
-
+    read_limit: int | None = None
     if stat.st_size > constants.MAX_FILE_SIZE_BYTES:
-        result["skipped"] = True
-        return result
+        large_text_extensions = getattr(constants, "LARGE_TEXT_SCAN_EXTENSIONS", frozenset())
+        if suffix in constants.BINARY_SKIP_EXTENSIONS or suffix not in large_text_extensions:
+            result["skipped"] = True
+            return result
+        # JS bundles/large JSON configs: scan a bounded prefix instead of
+        # skipping outright — hardcoded endpoints/keys are typically near the
+        # start of a bundled config, not spread across the whole file.
+        read_limit = getattr(constants, "LARGE_TEXT_SCAN_PREFIX_BYTES", constants.MAX_FILE_SIZE_BYTES)
 
     try:
-        data = file_path.read_bytes()
+        if read_limit is not None:
+            with file_path.open("rb") as fh:
+                data = fh.read(read_limit)
+        else:
+            data = file_path.read_bytes()
     except OSError:
         result["skipped"] = True
         return result
@@ -134,9 +141,12 @@ def scan_single_file(
         if token in seen_b64:
             continue
         seen_b64.add(token)
+        # Preceding text only: the key-material check inside
+        # decode_base64_if_interesting needs the text immediately before the
+        # token to look for an adjacent assignment pattern (e.g. `aes_key =
+        # "<token>`), not a window that also drifts into trailing bytes.
         context_start = max(0, token_match.start() - 160)
-        context_end = min(len(searchable), token_match.end() + 32)
-        context_window = searchable[context_start:context_end]
+        context_window = searchable[context_start:token_match.start()]
         decoded_payload = decode_base64_if_interesting(token, context_window=context_window)
         if decoded_payload:
             decoded_text, decoded_format = decoded_payload

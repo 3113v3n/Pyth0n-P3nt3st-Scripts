@@ -15,6 +15,7 @@ def build_artifact_paths(basename: Path) -> dict[str, Path]:
         "api_key_checklist": Path(f"{base}_api_key_checklist.txt"),
         "base64": Path(f"{base}_base64.txt"),
         "obfuscated_string_map": Path(f"{base}_obfuscated_string_map.txt"),
+        "agconnect_config": Path(f"{base}_agconnect_config.txt"),
         "integrity_findings": Path(f"{base}_integrity_findings.txt"),
         "integrity_controls": Path(f"{base}_integrity_controls.txt"),
         "summary": Path(f"{base}_summary.json"),

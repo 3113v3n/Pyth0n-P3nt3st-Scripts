@@ -14,6 +14,7 @@ from utils.shared import Commands, Config, CustomDecorators
 from utils.shared.progress_bar import model_name_from, token_usage_snapshot
 from utils.shared.view_modes import VIEW_MODE_TASK
 
+from .agconnect_helpers import decode_agconnect_strings, load_android_string_resources
 from .api_key_checks import MobileApiKeyChecksMixin
 from .dast_adb import MobileAdbDastMixin
 from .dynamic_validation import MobileDynamicValidationMixin
@@ -161,7 +162,15 @@ class MobileCommands(
                 self.update_grep_cmd()
 
             self.update_output_directory(test_domain)
-            folder_name, extraction_method = self.decompile_application(application)
+            # Device pulls / split-bundle exports commonly ship native libs and
+            # density resources only in sibling split_config.*.apk files next to
+            # the base APK; merge them in so both the source and REA binary
+            # pipelines actually see that content. Falls back to `application`
+            # unchanged when there is nothing to merge.
+            analysis_source = self.merge_split_apks(application)
+            folder_name, extraction_method = self.decompile_application(
+                application, analysis_source if analysis_source != application else None
+            )
 
             self.create_subfolder()
             output_prefix = f"{self.mobile_output_dir}/{self.file_name}"
@@ -175,11 +184,22 @@ class MobileCommands(
             root = Path(folder_name)
             workers = max(4, min(32, (os.cpu_count() or 4) * self.THREAD_FACTOR))
             self._set_scan_status("Mapping obfuscated resources and symbols...")
+            agconnect_decoded: dict[str, str] = {}
             if platform == "android":
                 (
                     self._android_obfuscated_resource_map,
                     self._android_obfuscated_symbol_map,
                 ) = self._build_android_obfuscated_maps(root)
+                # Huawei AGConnect/HMS ships its config as hex-encoded, AES-
+                # encrypted agc_*/agc_plugin_* string resources; decode them to
+                # readable text instead of leaving them as opaque hex in the
+                # hardcoded-secret report. Best-effort: apps without HMS or
+                # missing the key-material resources simply decode nothing.
+                try:
+                    agc_strings = load_android_string_resources(root)
+                    agconnect_decoded = decode_agconnect_strings(agc_strings)
+                except Exception:
+                    agconnect_decoded = {}
             else:
                 self._android_obfuscated_resource_map = {}
                 self._android_obfuscated_symbol_map = {}
@@ -256,6 +276,7 @@ class MobileCommands(
             api_key_report_file = artifact_paths["api_key_checklist"]
             base64_file = artifact_paths["base64"]
             obfuscated_map_file = artifact_paths["obfuscated_string_map"]
+            agconnect_config_file = artifact_paths["agconnect_config"]
             risk_file = artifact_paths["integrity_findings"]
             control_file = artifact_paths["integrity_controls"]
             summary_file = artifact_paths["summary"]
@@ -285,6 +306,7 @@ class MobileCommands(
                 self._android_obfuscated_resource_map,
                 obfuscated_refs,
             )
+            agconnect_config_count = self._write_agconnect_report(agconnect_config_file, agconnect_decoded)
             risk_count = self._write_integrity_report(risk_file, risk_findings)
             control_count = self._write_integrity_report(control_file, control_findings)
             self._set_scan_status("Building MASVS/MASTG compliance taxonomy...")
@@ -309,7 +331,9 @@ class MobileCommands(
             binary_analysis = self._run_optional_stage(
                 "REA binary analysis",
                 lambda: self.run_rea_binary_analysis(
-                    application=application,
+                    # Analyze the merged bundle (when one was built) so split-only
+                    # native libraries are inventoried and byte-scanned too.
+                    application=analysis_source,
                     platform=platform,
                     extraction_root=folder_name,
                     output_dir=self.mobile_output_dir,
@@ -334,6 +358,7 @@ class MobileCommands(
                 api_key_report_file=api_key_report_file,
                 base64_file=base64_file,
                 obfuscated_map_file=obfuscated_map_file,
+                agconnect_config_file=agconnect_config_file,
                 risk_file=risk_file,
                 control_file=control_file,
                 taxonomy_file=taxonomy_file,
@@ -344,6 +369,7 @@ class MobileCommands(
                 api_key_assessment_count=api_key_assessment_count,
                 base64_count=base64_count,
                 obfuscated_map_count=obfuscated_map_count,
+                agconnect_config_count=agconnect_config_count,
                 risk_count=risk_count,
                 control_count=control_count,
                 taxonomy_tagged_count=taxonomy_tagged_count,
@@ -375,6 +401,7 @@ class MobileCommands(
                 api_key_issue_count=len(api_key_findings),
                 base64_count=base64_count,
                 obfuscated_string_refs_count=obfuscated_map_count,
+                agconnect_config_count=agconnect_config_count,
                 risk_count=risk_count,
                 control_count=control_count,
                 combined_risk_count=len(combined_risk_findings),

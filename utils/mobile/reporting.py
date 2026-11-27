@@ -663,6 +663,31 @@ class MobileReportingMixin:
         return "\n".join([first, *normalized_rest])
 
     @staticmethod
+    def _write_agconnect_report(path: Path, decoded: dict[str, str]) -> int:
+        """Write the human-readable decode of every agc_/agc_plugin_ string
+        resource — the replacement for the raw hex value a reviewer would
+        otherwise see for each of these (see agconnect_helpers.py)."""
+        if not decoded:
+            return 0
+        with path.open("w", encoding="utf-8", errors="replace") as fh:
+            fh.write(f"{MobileReportingMixin._header('Huawei AGConnect/HMS Decoded Configuration')}\n\n")
+            fh.write(
+                f"  {len(decoded)} resource(s) decoded from Huawei AGConnect's obfuscated\n"
+                "  string-resource scheme (hex-encoded, AES-128-CBC). These are the\n"
+                "  readable values behind the agc_<hash>/agc_plugin_<hash> resource\n"
+                "  names reported elsewhere as opaque hex — decoded here instead of\n"
+                "  shown as hex. The resource NAME is a one-way SHA-256 hash and has\n"
+                "  no readable form; only the VALUE is recovered.\n\n"
+            )
+            for index, (name, value) in enumerate(sorted(decoded.items()), 1):
+                fh.write(f"\n{MobileReportingMixin._header(f'Resource {index} of {len(decoded)}')}\n")
+                MobileReportingMixin._write_field(fh, "RESOURCE", name, indent="    ", subsequent_indent="      ")
+                MobileReportingMixin._write_field(
+                    fh, "DECODED VALUE", value, indent="    ", subsequent_indent="      "
+                )
+        return len(decoded)
+
+    @staticmethod
     def _write_obfuscated_string_map(
         path: Path,
         resource_map: dict[int, dict],
@@ -804,6 +829,7 @@ class MobileReportingMixin:
             f"(issues: {summary.get('api_key_issue_count', 0)})",
             f"  Base64 payloads  : {summary.get('base64_count', 0):>6}",
             f"  Obfuscated refs  : {summary.get('obfuscated_string_refs_count', 0):>6}",
+            f"  AGConnect decoded: {summary.get('agconnect_config_count', 0):>6}",
             f"  Risk findings    : {summary.get('risk_count', 0):>6}",
             f"  Security controls: {summary.get('control_count', 0):>6}",
             f"  Taxonomy tagged  : {summary.get('taxonomy_tagged_count', 0):>6}",
@@ -897,3 +923,9 @@ class MobileReportingMixin:
             self.print_info_message("Detected integrity/security controls:")
             for row in summary["top_controls"]:
                 DisplayHandler._emit_message(f"  - {row}")
+
+        reports = summary.get("reports") or {}
+        if reports:
+            self.print_info_message("Saved artifact files:")
+            for label, path in sorted(reports.items()):
+                DisplayHandler._emit_message(f"  - {label}: {path}")

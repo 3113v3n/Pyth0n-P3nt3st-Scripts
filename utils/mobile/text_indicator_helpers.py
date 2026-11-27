@@ -29,9 +29,19 @@ def scan_text_for_indicators(constants, text: str, rel_file: str, *, skip_tls: b
                 break
 
     for category, title, severity, pattern in constants.ADVANCED_RISK_REGEX:
-        match = pattern.search(text)
-        if match:
+        # finditer (not search): a file can carry several distinct instances of
+        # the same weak-crypto/SQLi-concatenation pattern, each worth its own
+        # finding. Capped per pattern/file so a pathological file can't blow up
+        # the findings list; dedup on the rendered snippet avoids repeats that
+        # differ only in surrounding whitespace.
+        seen_snippets: set[str] = set()
+        for match in pattern.finditer(text):
+            if len(seen_snippets) >= 5:
+                break
             snippet = constants.clean_line(constants._snippet_around(text, match.group(0)))
+            if snippet in seen_snippets:
+                continue
+            seen_snippets.add(snippet)
             risks.append(
                 Finding(
                     category=category,

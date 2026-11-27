@@ -36,6 +36,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from .base64_helpers import decode_base64_if_interesting
 from .frida_script_builder import (
     build_frida_script,
     build_hook_manifest,
@@ -48,6 +49,8 @@ from .frida_script_builder import (
     select_hooks,
 )
 from .rea_bridge import ReaMcpSession, ReaToolResult, ReaUnavailableError, check_availability
+from .secret_helpers import is_probable_version_ip as _is_probable_version_ip
+from .secret_helpers import is_valuable_secret_evidence as _is_valuable_secret_evidence
 from .static_scan_constants import MobileStaticScanConstants
 
 SCHEMA_VERSION = "en3l.mobile.binary_analysis/1"
@@ -252,15 +255,28 @@ def find_secrets_in_bytes(
     secret_patterns: Sequence[tuple[str, str, re.Pattern[str]]],
     api_key_patterns: Sequence[tuple[str, re.Pattern[str]]] = (),
     printable_re: re.Pattern[bytes] | None = None,
+    url_re: re.Pattern[str] | None = None,
+    ip_re: re.Pattern[str] | None = None,
+    base64_token_re: re.Pattern[str] | None = None,
+    base64_decoder: Callable[[str, str], tuple[str, str] | None] | None = None,
+    is_valuable_evidence: Callable[[str, str], bool] | None = None,
+    is_probable_version_ip: Callable[[str, str, int], bool] | None = None,
     max_strings: int = 60000,
     max_bytes: int = 8 * 1024 * 1024,
     max_hits: int = 200,
 ) -> list[dict[str, Any]]:
-    """Scan raw bytes for credential-shaped strings.
+    """Scan raw bytes for credential-shaped strings, URLs, IPs and base64 payloads.
 
     Works for text and binary members alike: when the payload does not decode as
     text, printable runs are extracted first, which is how strings embedded in a
     ``.dex``, ``.so`` or compiled resource still get covered.
+
+    ``url_re``/``ip_re``/``base64_token_re``+``base64_decoder`` are optional so
+    callers that only want credential patterns (existing behaviour) can omit
+    them; when supplied, raw binaries get the same URL/IP/base64 coverage the
+    decompiled-source scanner (``file_scan_helpers.scan_single_file``) already
+    has — this is what source-and-binary parity for base64-decoded keys
+    requires.
     """
     payload = data[:max_bytes]
     try:
@@ -277,14 +293,14 @@ def find_secrets_in_bytes(
     findings: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
 
-    def record(title: str, severity: str, value: str, snippet: str) -> None:
+    def record(title: str, severity: str, value: str, snippet: str, *, mask: bool = True) -> None:
         if len(findings) >= max_hits:
             return
         key = (title, value)
         if key in seen:
             return
         seen.add(key)
-        masked = mask_secret(value)
+        masked = mask_secret(value) if mask else value
         # The context quotes the match, so the raw value has to be replaced before
         # this reaches a report: masking the value alone would still ship the
         # secret inside the surrounding text.
@@ -303,20 +319,68 @@ def find_secrets_in_bytes(
 
     for title, severity, pattern in secret_patterns:
         for text_match in pattern.finditer(text):
+            evidence = text_match.group(0)
+            if is_valuable_evidence is not None and not is_valuable_evidence(title, evidence):
+                continue
             record(
                 title,
                 severity,
-                text_match.group(0),
+                evidence,
                 text[max(0, text_match.start() - 60): text_match.end() + 60],
             )
 
     for title, pattern in api_key_patterns:
         for text_match in pattern.finditer(text):
+            evidence = text_match.group(0)
+            if is_valuable_evidence is not None and not is_valuable_evidence(title, evidence):
+                continue
             record(
                 title,
                 "high",
-                text_match.group(0),
+                evidence,
                 text[max(0, text_match.start() - 60): text_match.end() + 60],
+            )
+
+    if url_re is not None:
+        for url_match in url_re.finditer(text):
+            value = url_match.group(0)
+            record("URL embedded in binary", "info", value, value, mask=False)
+
+    if ip_re is not None:
+        for ip_match in ip_re.finditer(text):
+            value = ip_match.group(0)
+            # Binary printable-string dumps commonly contain ASN.1 OID
+            # literals from bundled crypto libraries ("1.3.6.1.4.1.1722.12.2.3")
+            # that happen to contain a 4-component digit run; the same
+            # version/OID-context heuristic the text scanner already applies
+            # catches most of these, just applied here too.
+            if is_probable_version_ip is not None and is_probable_version_ip(value, text, ip_match.start()):
+                continue
+            record(
+                "IP address embedded in binary",
+                "info",
+                value,
+                text[max(0, ip_match.start() - 40): ip_match.end() + 40],
+                mask=False,
+            )
+
+    if base64_token_re is not None and base64_decoder is not None:
+        for token_match in base64_token_re.finditer(text):
+            token = token_match.group(0)
+            # Preceding text only: decode_base64_if_interesting's key-material
+            # check needs the text immediately *before* the token to look for
+            # an adjacent assignment pattern, not a 160-char window that could
+            # also include unrelated trailing bytes.
+            context = text[max(0, token_match.start() - 160): token_match.start()]
+            decoded = base64_decoder(token, context)
+            if not decoded:
+                continue
+            decoded_text, decoded_format = decoded
+            record(
+                f"Base64 payload decoded from binary ({decoded_format})",
+                "medium",
+                token,
+                decoded_text[:200],
             )
 
     return findings
@@ -491,9 +555,23 @@ class MobileReaBinaryAnalysisMixin(MobileStaticScanConstants):
     REA_BUDGET_SECONDS = 240.0
     REA_INVENTORY_PAGE_SIZE = 400
     REA_MAX_INVENTORY_PAGES = 15
-    REA_NATIVE_LIBRARY_LIMIT = 8
+    # 8 was too low for a real app: a production banking APK in testing shipped
+    # 20 native libraries and only the first 8 (by inventory order, not size or
+    # risk) got ELF-layout/symbol analysis — the other 12 were silently marked
+    # "native library limit reached" with zero layout/control/Frida-hook
+    # evidence. REA_BUDGET_SECONDS (the per-session time budget) is the real
+    # backstop against pathological apps with hundreds of libraries; this cap
+    # just needs to comfortably cover a normal app's full native library set.
+    REA_NATIVE_LIBRARY_LIMIT = 24
     REA_SYMBOL_LIMIT = 400
     BINARY_SECRET_SCAN_MAX_BYTES = 8 * 1024 * 1024
+    # Native libraries (Flutter/React-Native apps routinely ship libflutter.so,
+    # libapp.so etc. at 10-80MB+) get a much higher ceiling and are read in
+    # overlapping chunks rather than loaded whole, so a large .so is scanned
+    # instead of silently reported as inventory-only.
+    BINARY_SECRET_SCAN_MAX_BYTES_NATIVE_LIB = 150 * 1024 * 1024
+    BINARY_SECRET_SCAN_CHUNK_BYTES = 16 * 1024 * 1024
+    BINARY_SECRET_SCAN_CHUNK_OVERLAP = 256
     BINARY_SECRET_SCAN_EXTENSIONS = _INTERESTING_SUFFIXES
     BINARY_SECRET_MAX_PER_FILE = 40
 
@@ -1063,6 +1141,18 @@ class MobileReaBinaryAnalysisMixin(MobileStaticScanConstants):
         secret_patterns = list(getattr(self, "SECRET_PATTERNS", []) or [])
         api_key_patterns = list(getattr(self, "API_KEY_VALUE_PATTERNS", []) or [])
         printable_re = getattr(self, "PRINTABLE_RE", None)
+        url_re = getattr(self, "URL_RE", None)
+        ip_re = getattr(self, "IP_RE", None)
+        base64_token_re = getattr(self, "BASE64_TOKEN_RE", None)
+
+        def base64_decoder(token: str, context: str) -> tuple[str, str] | None:
+            return decode_base64_if_interesting(self, token, context_window=context)
+
+        def is_valuable_evidence(title: str, evidence: str) -> bool:
+            return _is_valuable_secret_evidence(self, title, evidence)
+
+        def is_probable_version_ip(value: str, searchable: str, start: int) -> bool:
+            return _is_probable_version_ip(self, value, searchable, start)
 
         candidates: list[tuple[str, str]] = []
         for carrier in inventory.get("secret_carriers", []):
@@ -1084,26 +1174,57 @@ class MobileReaBinaryAnalysisMixin(MobileStaticScanConstants):
                 size = local.stat().st_size
             except OSError:
                 continue
-            if size > self.BINARY_SECRET_SCAN_MAX_BYTES:
+
+            is_native_lib = reason == "native library"
+            scan_ceiling = (
+                self.BINARY_SECRET_SCAN_MAX_BYTES_NATIVE_LIB
+                if is_native_lib
+                else self.BINARY_SECRET_SCAN_MAX_BYTES
+            )
+            if size > scan_ceiling:
                 payload["limitations"].append(
-                    f"{rel_path} is {size} bytes, above the {self.BINARY_SECRET_SCAN_MAX_BYTES}-byte "
+                    f"{rel_path} is {size} bytes, above the {scan_ceiling}-byte "
                     "byte-scan ceiling; only its inventory entry is reported."
                 )
                 continue
+
             try:
-                data = local.read_bytes()
+                if is_native_lib and size > self.BINARY_SECRET_SCAN_MAX_BYTES:
+                    hits = self._scan_large_binary_in_chunks(
+                        local,
+                        size,
+                        rel_path=rel_path,
+                        secret_patterns=secret_patterns,
+                        api_key_patterns=api_key_patterns,
+                        printable_re=printable_re,
+                        url_re=url_re,
+                        ip_re=ip_re,
+                        base64_token_re=base64_token_re,
+                        base64_decoder=base64_decoder,
+                        is_valuable_evidence=is_valuable_evidence,
+                        is_probable_version_ip=is_probable_version_ip,
+                        max_hits=self.BINARY_SECRET_MAX_PER_FILE,
+                    )
+                else:
+                    data = local.read_bytes()
+                    hits = find_secrets_in_bytes(
+                        data,
+                        rel_path=rel_path,
+                        secret_patterns=secret_patterns,
+                        api_key_patterns=api_key_patterns,
+                        printable_re=printable_re,
+                        url_re=url_re,
+                        ip_re=ip_re,
+                        base64_token_re=base64_token_re,
+                        base64_decoder=base64_decoder,
+                        is_valuable_evidence=is_valuable_evidence,
+                        is_probable_version_ip=is_probable_version_ip,
+                        max_hits=self.BINARY_SECRET_MAX_PER_FILE,
+                    )
             except OSError as error:
                 payload["limitations"].append(f"{rel_path} could not be read: {error}")
                 continue
             scanned += 1
-            hits = find_secrets_in_bytes(
-                data,
-                rel_path=rel_path,
-                secret_patterns=secret_patterns,
-                api_key_patterns=api_key_patterns,
-                printable_re=printable_re,
-                max_hits=self.BINARY_SECRET_MAX_PER_FILE,
-            )
             for hit in hits:
                 hit["carrier_reason"] = reason
                 secrets.append(hit)
@@ -1126,6 +1247,61 @@ class MobileReaBinaryAnalysisMixin(MobileStaticScanConstants):
                 "bounded negative, not proof the app holds no secrets (encoded or remote-config values "
                 "are out of scope here)."
             )
+
+    def _scan_large_binary_in_chunks(
+        self,
+        path: Path,
+        size: int,
+        *,
+        rel_path: str,
+        secret_patterns: Sequence[tuple[str, str, re.Pattern[str]]],
+        api_key_patterns: Sequence[tuple[str, re.Pattern[str]]],
+        printable_re: re.Pattern[bytes] | None,
+        url_re: re.Pattern[str] | None,
+        ip_re: re.Pattern[str] | None,
+        base64_token_re: re.Pattern[str] | None,
+        base64_decoder: Callable[[str, str], tuple[str, str] | None] | None,
+        is_valuable_evidence: Callable[[str, str], bool] | None = None,
+        is_probable_version_ip: Callable[[str, str, int], bool] | None = None,
+        max_hits: int,
+    ) -> list[dict[str, Any]]:
+        """Scan a native library too large for a single read, in overlapping windows.
+
+        Chunks overlap by ``BINARY_SECRET_SCAN_CHUNK_OVERLAP`` bytes so a secret
+        straddling a chunk boundary is still captured whole in at least one
+        window; duplicate hits from the overlap are harmless since
+        ``_collect_secrets`` dedupes by (title, fingerprint) afterwards.
+        """
+        chunk_size = self.BINARY_SECRET_SCAN_CHUNK_BYTES
+        overlap = self.BINARY_SECRET_SCAN_CHUNK_OVERLAP
+        hits: list[dict[str, Any]] = []
+        with path.open("rb") as fh:
+            offset = 0
+            while offset < size and len(hits) < max_hits:
+                fh.seek(offset)
+                chunk = fh.read(chunk_size)
+                if not chunk:
+                    break
+                hits.extend(
+                    find_secrets_in_bytes(
+                        chunk,
+                        rel_path=rel_path,
+                        secret_patterns=secret_patterns,
+                        api_key_patterns=api_key_patterns,
+                        printable_re=printable_re,
+                        url_re=url_re,
+                        ip_re=ip_re,
+                        base64_token_re=base64_token_re,
+                        base64_decoder=base64_decoder,
+                        is_valuable_evidence=is_valuable_evidence,
+                        is_probable_version_ip=is_probable_version_ip,
+                        max_hits=max_hits - len(hits),
+                    )
+                )
+                if len(chunk) < chunk_size:
+                    break
+                offset += chunk_size - overlap
+        return hits
 
     # -- control fusion + frida -------------------------------------------
 

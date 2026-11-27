@@ -88,6 +88,66 @@ class MobileExtractionMixin:
                 continue
             shutil.rmtree(child, ignore_errors=True)
 
+    def merge_split_apks(self, application: str) -> str:
+        """Merge sibling Android App Bundle split APKs into one combined archive.
+
+        A device pull of an installed app (``adb shell pm path <pkg>``, or a
+        split export from most device/extraction tooling) commonly yields a
+        ``base.apk`` plus several ``split_config.<qualifier>.apk`` siblings —
+        one per ABI/density/locale. Native libraries and density-specific
+        resources live *only* in those split files, never in the base APK, so
+        scanning just the base file silently misses them from both the
+        static-source and REA binary pipelines. This looks for siblings next
+        to ``application`` and, if found, merges every member into one zip
+        (base entries win on name collisions, so the base AndroidManifest.xml
+        and resources.arsc stay authoritative; splits only ever *add* new
+        paths such as ``lib/arm64-v8a/*.so``).
+
+        Returns the original path unchanged when there is nothing to merge,
+        or merging fails for any reason — callers always get back a usable
+        path, just without split coverage.
+        """
+        app_path = Path(application)
+        if app_path.suffix.lower() != ".apk" or app_path.name.lower().startswith("split_"):
+            return application
+
+        try:
+            splits = sorted(
+                p for p in app_path.parent.glob("split_*.apk")
+                if p.is_file() and p.resolve() != app_path.resolve()
+            )
+        except OSError:
+            return application
+        if not splits:
+            return application
+
+        merged_dir = Path(self.working_dir) / ".tmp" / "mobile-merged-bundles"
+        try:
+            merged_dir.mkdir(parents=True, exist_ok=True)
+            merged_path = merged_dir / f"{app_path.stem}_merged.apk"
+            seen_names: set[str] = set()
+            with zipfile.ZipFile(merged_path, "w", zipfile.ZIP_DEFLATED) as out_zip:
+                for source in (app_path, *splits):
+                    with zipfile.ZipFile(source, "r") as in_zip:
+                        for info in in_zip.infolist():
+                            if info.is_dir() or info.filename in seen_names:
+                                continue
+                            seen_names.add(info.filename)
+                            out_zip.writestr(info, in_zip.read(info.filename))
+        except (OSError, zipfile.BadZipFile) as error:
+            self.print_warning_message(
+                "Could not merge split APKs; analyzing the base APK only",
+                file_path=str(error),
+            )
+            return application
+
+        self.print_info_message(
+            f"Merged {len(splits)} split APK(s) found alongside {app_path.name} "
+            "so native libraries and density-specific resources are included in analysis",
+            file_path=", ".join(p.name for p in splits),
+        )
+        return str(merged_path)
+
     def _extract_with_apktool(self, package: str, folder_name: str) -> bool:
         if not shutil.which("apktool"):
             return False
@@ -124,7 +184,15 @@ class MobileExtractionMixin:
             self.print_error_message("Failed to extract package", exception_error=error)
             raise
 
-    def decompile_application(self, package: str) -> tuple[str, str]:
+    def decompile_application(self, package: str, extraction_source: str | None = None) -> tuple[str, str]:
+        """Decompile/extract ``package``.
+
+        ``extraction_source``, when given, is unzipped instead of ``package``
+        itself (e.g. a merged bundle built by :meth:`merge_split_apks`), while
+        naming, caching and fingerprinting still key off the original
+        ``package`` path — so output filenames and the extraction cache stay
+        stable regardless of whether split APKs were merged in.
+        """
         self.file_type = self.get_file_extension(package).lower()
         if self.file_type not in {"apk", "ipa"}:
             raise ValueError(f"Unsupported mobile package type: {self.file_type}")
@@ -146,7 +214,7 @@ class MobileExtractionMixin:
             shutil.rmtree(extraction_dir, ignore_errors=True)
         extraction_dir.mkdir(parents=True, exist_ok=True)
 
-        method = self._unzip_package(package, self.folder_name)
+        method = self._unzip_package(extraction_source or package, self.folder_name)
         try:
             marker.write_text("ok", encoding="utf-8")
         except OSError:

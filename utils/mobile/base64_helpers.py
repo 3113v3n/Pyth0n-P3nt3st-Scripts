@@ -41,6 +41,74 @@ def is_noise_base64_context(constants, context_window: str) -> bool:
     return bool(constants.BASE64_DATA_URI_PREFIX_RE.search(context))
 
 
+#: Dalvik/JVM internal type-descriptor shape: ``Lpackage/sub/ClassName``. Any
+#: token matching this is a smali/Java fully-qualified class reference, not
+#: base64 data — confirmed against a live scan where field/type declarations
+#: like ``secretKeySpec:Ljavax/crypto/spec/SecretKeySpec;`` (smali's
+#: ``name:Type;`` syntax, which a colon-based key-assignment check cannot
+#: distinguish from ``key: "value"``) were decoded and flagged as key
+#: material purely because the class path happens to use the base64
+#: alphabet (letters and ``/``). Requires 2+ path segments so a short,
+#: coincidentally slash-containing real token isn't rejected.
+_SMALI_TYPE_DESCRIPTOR_RE = re.compile(
+    r"^L[A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*){2,}$"
+)
+
+
+#: A key/secret-ish identifier immediately followed by an assignment and,
+#: optionally, an opening quote, right at the end of the text preceding a
+#: token — e.g. ``aes_key = "``, ``"secret": "``, ``hmacKey=``.
+#:
+#: This must be *adjacent*, not just present somewhere in a wide window:
+#: a loose "does the word 'key' appear anywhere nearby" check fires
+#: constantly on real decompiled code, because unrelated identifiers merely
+#: mentioning Android's own crypto/keystore APIs (``CryptoObjectUtils``,
+#: ``KeyStoreException``, ``BiometricPrompt$CryptoObject``) sit beside
+#: coincidental base64-alphabet runs (smali/Java fully-qualified class names
+#: are letters and ``/`` — also the base64 alphabet) constantly. Confirmed
+#: against a live scan: without the adjacency requirement, smali type
+#: descriptors like ``Landroidx/annotation/RequiresApi`` were flagged as
+#: "binary key material" purely because the word "key" appeared somewhere in
+#: the surrounding 160 characters of unrelated code.
+_KEY_ASSIGNMENT_RE = re.compile(
+    r"(?i)(?:key|secret|aes|hmac|nonce|salt|cipher)[a-z0-9_]*[\"']?\s*[=:]\s*[\"']?\s*$"
+)
+#: Byte lengths of common symmetric keys/HMAC digests (AES-128/192/256,
+#: ChaCha20, HMAC-SHA256/512). 24/32-byte decodes are the only ones reachable
+#: from BASE64_TOKEN_RE's 24-char minimum token length in practice.
+_RAW_KEY_BYTE_LENGTHS = (24, 32, 64)
+#: How far back from the token to look for the assignment pattern.
+_KEY_ASSIGNMENT_LOOKBACK = 60
+
+
+def _raw_key_material(raw: bytes, preceding_context: str) -> str | None:
+    """Detect a base64 token whose decoded bytes are raw key material.
+
+    A base64-encoded *binary* key (not a PEM/text secret) decodes to bytes
+    that are mostly non-printable, so the printable/ASCII gate below always
+    drops it — exactly the "base64-decoded key from source/binary" case a
+    pure text-secret detector misses. This runs first, before that gate, and
+    only fires when the length matches a common key size *and* the token is
+    immediately preceded by a key-assignment pattern (not just "the word key
+    appears somewhere nearby").
+    """
+    if len(raw) not in _RAW_KEY_BYTE_LENGTHS:
+        return None
+    tail = str(preceding_context or "")[-_KEY_ASSIGNMENT_LOOKBACK:]
+    if not _KEY_ASSIGNMENT_RE.search(tail):
+        return None
+    try:
+        text = raw.decode("utf-8")
+        printable_ratio = sum(ch.isprintable() for ch in text) / max(len(text), 1)
+        if printable_ratio >= 0.6:
+            # Printable text of this length (e.g. a 32-char password) is
+            # already covered by the text-secret path below.
+            return None
+    except UnicodeDecodeError:
+        pass
+    return raw.hex()
+
+
 def decode_base64_if_interesting(
     constants,
     token: str,
@@ -53,15 +121,22 @@ def decode_base64_if_interesting(
         return None
     if is_noise_base64_context(constants, context_window):
         return None
+    if _SMALI_TYPE_DESCRIPTOR_RE.match(token):
+        return None
 
-    def decode_once(candidate: str) -> str | None:
+    def decode_raw(candidate: str) -> bytes | None:
         normalized = re.sub(r"\s+", "", candidate)
         if len(normalized) < 8:
             return None
         try:
             padded = normalized + "=" * ((4 - len(normalized) % 4) % 4)
-            decoded_bytes = base64.b64decode(padded, validate=True)
+            return base64.b64decode(padded, validate=True)
         except (ValueError, binascii.Error):
+            return None
+
+    def decode_once(candidate: str) -> str | None:
+        decoded_bytes = decode_raw(candidate)
+        if decoded_bytes is None:
             return None
         if len(decoded_bytes) < 4 or len(decoded_bytes) > constants.MAX_BASE64_DECODE_BYTES:
             return None
@@ -71,6 +146,12 @@ def decode_base64_if_interesting(
         if any(ord(ch) < 32 and ch not in "\t\r\n" for ch in decoded_text_):
             return None
         return decoded_text_
+
+    first_pass_bytes = decode_raw(token)
+    if first_pass_bytes is not None:
+        hex_key = _raw_key_material(first_pass_bytes, context_window)
+        if hex_key:
+            return f"{len(first_pass_bytes)}-byte binary key material (hex): {hex_key}", "binary_key"
 
     decoded_text = decode_once(token)
     if not decoded_text:

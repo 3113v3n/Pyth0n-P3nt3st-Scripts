@@ -17,7 +17,14 @@ class MobileStaticScanConstants:
     PRINTABLE_RE = re.compile(rb"[\x20-\x7E]{8,}")
     URL_RE = re.compile(r"\b(?:https?|wss?)://[^\s\"'<>]+", re.IGNORECASE)
     IP_RE = re.compile(
-        r"(?<!\d\.)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\.\d)"
+        # (?<!\d) blocks a match starting mid-digit-run (e.g. the "22.12.2.3"
+        # tail of OID "...1722.12.2.3" — confirmed on a real app bundling a
+        # PDF/crypto library whose embedded ASN.1 OID string literals were
+        # being reported as discovered IP addresses); (?<!\d\.) additionally
+        # blocks the first octet of an *already-matched* earlier group from
+        # being re-matched as the start of a second, overlapping IP in a
+        # 5+-component chain like "1.2.3.4.5".
+        r"(?<!\d)(?<!\d\.)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\.\d)"
     )
     URL_TRAILING_JUNK_RE = re.compile(r"[.,;:)\]}>\"']+$")
     URL_PLACEHOLDER_RE = re.compile(r"%[a-zA-Z]")
@@ -60,6 +67,13 @@ class MobileStaticScanConstants:
         ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".mp3", ".wav", ".ogg",
         ".mp4", ".mov", ".avi", ".ttf", ".otf", ".woff", ".woff2", ".so",
     }
+
+    # React Native/Hermes (index.android.bundle, main.jsbundle) and large JSON
+    # config/asset files routinely exceed MAX_FILE_SIZE_BYTES and commonly carry
+    # hardcoded API endpoints/keys. Rather than skip them outright, these get a
+    # bounded prefix scan instead of a hard skip.
+    LARGE_TEXT_SCAN_EXTENSIONS = {".js", ".json", ".bundle", ".jsbundle"}
+    LARGE_TEXT_SCAN_PREFIX_BYTES = 32 * 1024 * 1024
 
     URL_IGNORE_RE = re.compile(
         r"\.(?:css|gif|jpeg|jpg|ogg|otf|png|svg|ttf|woff|woff2)(?:\?|$)",

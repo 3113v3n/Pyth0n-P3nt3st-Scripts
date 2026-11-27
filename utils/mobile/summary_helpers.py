@@ -16,6 +16,7 @@ def build_reports_map(
     api_key_report_file: Path,
     base64_file: Path,
     obfuscated_map_file: Path,
+    agconnect_config_file: Path | None = None,
     risk_file: Path,
     control_file: Path,
     taxonomy_file: Path,
@@ -26,6 +27,7 @@ def build_reports_map(
     api_key_assessment_count: int,
     base64_count: int,
     obfuscated_map_count: int,
+    agconnect_config_count: int = 0,
     risk_count: int,
     control_count: int,
     taxonomy_tagged_count: int,
@@ -51,6 +53,8 @@ def build_reports_map(
         reports["base64"] = str(base64_file)
     if obfuscated_map_count:
         reports["obfuscated_string_map"] = str(obfuscated_map_file)
+    if agconnect_config_count:
+        reports["agconnect_config"] = str(agconnect_config_file)
     if risk_count:
         reports["integrity_findings"] = str(risk_file)
     if control_count:
@@ -114,6 +118,7 @@ def build_scan_summary(
     api_key_issue_count: int,
     base64_count: int,
     obfuscated_string_refs_count: int,
+    agconnect_config_count: int = 0,
     risk_count: int,
     control_count: int,
     combined_risk_count: int,
@@ -143,6 +148,7 @@ def build_scan_summary(
         "api_key_issue_count": api_key_issue_count,
         "base64_count": base64_count,
         "obfuscated_string_refs_count": obfuscated_string_refs_count,
+        "agconnect_config_count": agconnect_config_count,
         "risk_count": risk_count,
         "control_count": control_count,
         "combined_risk_count": combined_risk_count,
