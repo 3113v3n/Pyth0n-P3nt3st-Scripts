@@ -57,6 +57,34 @@ def _command_timed_out(result: Any) -> bool:
     except (TypeError, ValueError):
         return False
 
+
+_FRIDA_NO_PAUSE_SUPPORT: bool | None = None
+
+
+def _frida_cli_supports_no_pause() -> bool:
+    """True when the installed ``frida`` CLI still accepts ``--no-pause``.
+
+    frida-tools removed the flag once resume-after-load became the default, so a
+    hardcoded ``--no-pause`` makes the whole invocation fail with
+    ``error: unrecognized arguments: --no-pause`` on current frida (16/17+).
+    The answer is cached: the CLI does not change mid-run.
+    """
+    global _FRIDA_NO_PAUSE_SUPPORT
+    if _FRIDA_NO_PAUSE_SUPPORT is None:
+        try:
+            help_text = Commands.execute_command_safe(["frida", "--help"], timeout=20)
+            text = "\n".join(
+                part
+                for part in (
+                    str(getattr(help_text, "stdout", "") or ""),
+                    str(getattr(help_text, "stderr", "") or ""),
+                )
+            )
+            _FRIDA_NO_PAUSE_SUPPORT = "--no-pause" in text
+        except Exception:
+            _FRIDA_NO_PAUSE_SUPPORT = False
+    return bool(_FRIDA_NO_PAUSE_SUPPORT)
+
 #: logcat lines worth a finding, with the severity to attach.
 LOG_SECURITY_PATTERNS: tuple[tuple[str, str, str], ...] = (
     (
@@ -947,37 +975,104 @@ class MobileAdbDastMixin(MobileStaticScanConstants):
             )
             return
 
+        # frida -l loads the script from the HOST filesystem over the frida
+        # protocol, so the agent must point at the local path. The device push is
+        # kept only as a convenience copy for operators who attach by other means;
+        # it must never be the path handed to -l (that regressed to a "No such
+        # file" spawn error, because the device path does not exist on the host).
         pushed = self._dast_adb_text(
             ["push", str(script_path), "/data/local/tmp/en3l_bypass.js"], device=device, timeout=60
         )
-        run = Commands.execute_command_safe(
-            [
-                "frida",
-                "-U",
-                "-f",
-                package_name,
-                "-l",
-                "/data/local/tmp/en3l_bypass.js",
-                "--no-pause",
-            ],
-            timeout=self.DAST_FRIDA_RUN_SECONDS,
-        )
+        frida_argv = [
+            "frida",
+            "-U",
+            "-f",
+            package_name,
+            "-l",
+            str(script_path),
+        ]
+        if _frida_cli_supports_no_pause():
+            frida_argv.append("--no-pause")
+        run = Commands.execute_command_safe(frida_argv, timeout=self.DAST_FRIDA_RUN_SECONDS)
         output = "\n".join(
             part for part in (str(getattr(run, "stdout", "") or ""), str(getattr(run, "stderr", "") or ""))
             if part.strip()
         )
         installed = re.findall(r"installed: (\S+)", output)
         failed = re.findall(r"failed: (\S+) -> (.*)", output)
+
+        # Classify the outcome honestly: the command running is not the same as
+        # the hooks loading. Three failure shapes must not be reported as a
+        # successful bypass, because each means the opposite thing to the reader.
+        lowered = output.lower()
+        cli_error = bool(re.search(r"unrecognized arguments|error: |invalid choice", lowered))
+        # The target closing the connection as the script loads, or refusing to
+        # spawn, is the signature of native anti-instrumentation (RASP) — strong
+        # evidence in its own right, not a tooling failure to paper over.
+        target_terminated = bool(
+            re.search(
+                r"failed to load script|connection is closed|process terminated|"
+                r"failed to spawn|unable to (find|access|attach)|need gadget",
+                lowered,
+            )
+        )
         frida_info.update(
             {
-                "status": "executed",
-                "executed": True,
+                "executed": not cli_error,
                 "push_output": pushed[-200:],
                 "installed_hooks": installed,
                 "failed_hooks": [name for name, _reason in failed],
                 "output_tail": output[-1200:],
             }
         )
+
+        if cli_error:
+            frida_info["status"] = "cli-error"
+            payload["frida"] = frida_info
+            payload["checks"].append(
+                {
+                    "check": "frida_instrumentation",
+                    "status": "unavailable",
+                    "reason": "The frida CLI rejected the invocation; no hooks were loaded.",
+                    "output_tail": output[-400:],
+                }
+            )
+            return
+
+        if not installed and target_terminated:
+            frida_info["status"] = "target-terminated"
+            payload["frida"] = frida_info
+            payload["checks"].append(
+                {
+                    "check": "frida_instrumentation",
+                    "status": "performed",
+                    "installed_hooks": 0,
+                    "failed_hooks": len(failed),
+                    "detail": "The target closed the instrumentation session before the hooks loaded.",
+                }
+            )
+            payload["entries"].append(
+                {
+                    "category": "resilience",
+                    "title": "App Resisted Instrumentation (Native Anti-Frida / RASP Active)",
+                    "severity": "info",
+                    "count": 1,
+                    "detail": (
+                        "Spawning the app under Frida closed the instrumentation session before the "
+                        "integrity-bypass hooks could load (no 'installed:' lines, and the session reported "
+                        "the process gone). This is the signature of native, pre-hook anti-instrumentation: "
+                        "the client-side controls are enforced below the managed-code layer the generated "
+                        "script targets, so defeating them needs early native hooks or a stealthed agent, "
+                        "not the generic script. A positive resilience signal for the app."
+                    ),
+                    "validation_state": "dynamic-confirmed",
+                    "evidence_samples": [line.strip() for line in output.splitlines() if line.strip()][-3:],
+                    "source_files": [package_name],
+                }
+            )
+            return
+
+        frida_info["status"] = "executed"
         payload["frida"] = frida_info
         payload["checks"].append(
             {

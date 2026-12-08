@@ -287,3 +287,72 @@ def test_run_adb_dast_refuses_frida_injection_without_opt_in(monkeypatch, no_sle
     assert "execute_frida=False" in check["reason"]
     assert payload["frida"]["executed"] is False
     assert payload["frida"]["script_path"] == str(script)
+
+
+class FakeAdbWithFrida(FakeAdb):
+    """FakeAdb that also answers the host ``frida`` CLI for execute_frida runs."""
+
+    def __init__(self, *, frida_output: str = "", help_has_no_pause: bool = False, **kwargs):
+        super().__init__(**kwargs)
+        self.frida_output = frida_output
+        self.help_has_no_pause = help_has_no_pause
+        self.frida_argv: list[str] | None = None
+
+    def __call__(self, command, **kwargs):
+        argv = [str(part) for part in command]
+        if argv[:1] == ["frida"]:
+            self.calls.append(argv)
+            if argv[1:] == ["--help"]:
+                return _result("usage: frida [options]\n" + ("  --no-pause\n" if self.help_has_no_pause else ""))
+            self.frida_argv = argv
+            return _result(self.frida_output)
+        return super().__call__(command, **kwargs)
+
+
+@pytest.fixture()
+def reset_frida_probe(monkeypatch):
+    monkeypatch.setattr(dast_adb, "_FRIDA_NO_PAUSE_SUPPORT", None, raising=False)
+
+
+def _run_frida(monkeypatch, adb, tmp_path, **kwargs):
+    script = tmp_path / "bypass.js"
+    script.write_text("// generated\n", encoding="utf-8")
+    return _run(monkeypatch, adb, frida_script_path=script, execute_frida=True, **kwargs)
+
+
+def test_frida_invocation_omits_no_pause_when_cli_lacks_it(monkeypatch, no_sleep, reset_frida_probe, tmp_path):
+    adb = FakeAdbWithFrida(frida_output="installed: pinning\ninstalled: anti_root\n", help_has_no_pause=False)
+    payload = _run_frida(monkeypatch, adb, tmp_path)
+
+    assert "--no-pause" not in (adb.frida_argv or [])
+    assert payload["frida"]["status"] == "executed"
+    assert payload["frida"]["installed_hooks"] == ["pinning", "anti_root"]
+    check = next(c for c in payload["checks"] if c["check"] == "frida_instrumentation")
+    assert check["status"] == "performed" and check["installed_hooks"] == 2
+
+
+def test_frida_invocation_keeps_no_pause_when_cli_supports_it(monkeypatch, no_sleep, reset_frida_probe, tmp_path):
+    adb = FakeAdbWithFrida(frida_output="installed: pinning\n", help_has_no_pause=True)
+    _run_frida(monkeypatch, adb, tmp_path)
+    assert "--no-pause" in (adb.frida_argv or [])
+
+
+def test_frida_cli_error_is_reported_not_counted_as_success(monkeypatch, no_sleep, reset_frida_probe, tmp_path):
+    adb = FakeAdbWithFrida(frida_output="frida: error: unrecognized arguments: --no-pause\n")
+    payload = _run_frida(monkeypatch, adb, tmp_path)
+
+    assert payload["frida"]["status"] == "cli-error"
+    assert payload["frida"]["executed"] is False
+    check = next(c for c in payload["checks"] if c["check"] == "frida_instrumentation")
+    assert check["status"] == "unavailable"
+    assert not any(e["title"].startswith("Integrity Bypass Script Executed") for e in payload["entries"])
+
+
+def test_frida_target_termination_is_flagged_as_rasp(monkeypatch, no_sleep, reset_frida_probe, tmp_path):
+    adb = FakeAdbWithFrida(frida_output="Spawning `com.example.app`...\nFailed to load script: the connection is closed\n")
+    payload = _run_frida(monkeypatch, adb, tmp_path)
+
+    assert payload["frida"]["status"] == "target-terminated"
+    assert payload["frida"]["installed_hooks"] == []
+    titles = {e["title"] for e in payload["entries"]}
+    assert "App Resisted Instrumentation (Native Anti-Frida / RASP Active)" in titles
