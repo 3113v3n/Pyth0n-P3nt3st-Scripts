@@ -361,6 +361,16 @@ class InteractionHandler:
             default=False,
             help="Generate the Frida script from detected controls only, without the universal hook families.",
         )
+        parser.add_argument(
+            "--reasoning-mode",
+            dest="reasoning_mode",
+            choices=("off", "on-failure", "always"),
+            default="on-failure",
+            help=(
+                "En3L diagnosis of DAST checks: 'on-failure' (default) diagnoses checks that could not run; "
+                "'always' diagnoses every check; 'off' disables it."
+            ),
+        )
 
     @staticmethod
     def _add_va_arguments(subparsers):
@@ -691,6 +701,7 @@ class InteractionHandler:
             "dast_install_package": bool(getattr(args, "dast_install_package", False)),
             "dast_execute_frida": bool(getattr(args, "dast_execute_frida", False)),
             "frida_evidence_only": bool(getattr(args, "frida_evidence_only", False)),
+            "reasoning_mode": str(getattr(args, "reasoning_mode", "on-failure") or "on-failure"),
         }
 
         # CLI behavior: if directory is provided, scan all APK/IPA files by default.

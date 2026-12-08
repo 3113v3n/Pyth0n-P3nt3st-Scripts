@@ -48,6 +48,10 @@ class MobileAssessment(MobileCommands):
         self.dast_install_package = bool(data.get("dast_install_package", False))
         self.dast_execute_frida = bool(data.get("dast_execute_frida", False))
         self.frida_evidence_only = bool(data.get("frida_evidence_only", False))
+        # En3L diagnoses DAST checks that could not run. "on-failure" is the default.
+        from utils.mobile.reasoning_checks import normalize_reasoning_mode
+
+        self.reasoning_mode = normalize_reasoning_mode(data.get("reasoning_mode"))
 
     def _inspect_files(self, test_domain: str, operating_system: str):
         """Execute the mobile application testing module

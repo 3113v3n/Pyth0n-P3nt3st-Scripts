@@ -74,6 +74,8 @@ class MobileCommands(
         self.dast_install_package = False
         self.dast_execute_frida = False
         self.frida_evidence_only = False
+        # En3L reasoning on DAST checks: diagnose only the checks that failed to run by default.
+        self.reasoning_mode = "on-failure"
 
         self._scan_stats: dict = {}
         self._nuclei_templates_synced = False
@@ -493,6 +495,21 @@ class MobileCommands(
                 }
                 if adb_dast.get("report_path"):
                     summary["reports"]["adb_dast"] = str(adb_dast["report_path"])
+
+            if adb_dast and self.reasoning_mode != "off":
+                from utils.mobile.reasoning_checks import diagnose_checks
+
+                try:
+                    diagnoses = diagnose_checks(
+                        adb_dast,
+                        mode=self.reasoning_mode,
+                        workspace=self.mobile_output_dir,
+                    )
+                except Exception as exc:  # reasoning is advisory; it must not fail the scan
+                    diagnoses = []
+                    stage_limitations.append(f"En3L reasoning skipped: {exc}")
+                if diagnoses:
+                    summary["reasoning"] = {"mode": self.reasoning_mode, "diagnoses": diagnoses}
 
             if stage_limitations:
                 summary["limitations"] = list(stage_limitations)
