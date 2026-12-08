@@ -113,6 +113,45 @@ class En3LAgent:
         self._write_payload(state, payload)
         return payload
 
+    def diagnose(
+        self,
+        problem: str,
+        *,
+        context: dict[str, Any] | None = None,
+        observations: dict[str, str] | None = None,
+        observe: Any | None = None,
+        ai_client: Any | None = None,
+    ) -> dict[str, Any]:
+        """Run En3L's System-Two differential diagnosis on a stuck problem.
+
+        Hypotheses come from the model when ``ai_client`` is enabled, otherwise from the
+        built-in pattern library. The trace is written under ``<workspace>/<AI_WORKSPACE_DIRNAME>/diagnoses``
+        so a run can be reviewed later. Nothing here executes against a target: ``observe``
+        is a caller-supplied probe, and it is optional.
+        """
+        from utils.shared.reasoning_engine import ReasoningEngine
+
+        ask = None
+        if ai_client is not None and getattr(ai_client, "enabled", False):
+            ask_fn = getattr(ai_client, "_ask", None)
+            if callable(ask_fn):
+                ask = ask_fn
+        trace = ReasoningEngine(ask=ask).reason(
+            problem,
+            context=context,
+            observe=observe,
+            observations=observations,
+        )
+        record = {"generated_at": self._isoformat(self._utc_now()), **trace.as_dict()}
+        diagnoses_dir = self.en3l_dir / "diagnoses"
+        diagnoses_dir.mkdir(parents=True, exist_ok=True)
+        stamp = self._utc_now().strftime("%Y%m%dT%H%M%S%fZ")
+        path = diagnoses_dir / f"diagnosis-{stamp}.json"
+        path.write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
+        record["artifact_path"] = str(path)
+        record["narrative"] = list(trace.narrative())
+        return record
+
     def _build_payload(
         self,
         state: En3LRunState,
