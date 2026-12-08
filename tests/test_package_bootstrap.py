@@ -136,3 +136,50 @@ def test_ensure_project_virtualenv_routes_bootstrap_message_to_transcript_when_s
     assert captured.out == ""
     assert result is True
     assert "[Bootstrap] First run detected. Creating project virtualenv..." in transcript
+
+
+def test_venv_is_stale_false_for_missing_or_foreign_dir(tmp_path):
+    from handlers.package_bootstrap import venv_is_stale
+
+    venv_dir = tmp_path / ".venv"
+    assert venv_is_stale(venv_dir, venv_dir / "bin/python") is False
+    venv_dir.mkdir()  # no pyvenv.cfg: not ours, never flagged for removal
+    assert venv_is_stale(venv_dir, venv_dir / "bin/python") is False
+
+
+def test_venv_is_stale_true_for_dangling_interpreter_link(tmp_path):
+    from handlers.package_bootstrap import venv_is_stale
+
+    venv_dir = tmp_path / ".venv"
+    (venv_dir / "bin").mkdir(parents=True)
+    (venv_dir / "pyvenv.cfg").write_text("version = 3.13.12\n", encoding="utf-8")
+    python = venv_dir / "bin/python"
+    python.symlink_to(tmp_path / "gone/python3.13")
+    assert venv_is_stale(venv_dir, python) is True
+
+
+def test_venv_is_stale_true_when_interpreter_cannot_import_pip(tmp_path, monkeypatch):
+    import subprocess as sp
+
+    from handlers import package_bootstrap
+
+    venv_dir = tmp_path / ".venv"
+    (venv_dir / "bin").mkdir(parents=True)
+    (venv_dir / "pyvenv.cfg").write_text("version = 3.13.12\n", encoding="utf-8")
+    python = venv_dir / "bin/python"
+    python.write_text("", encoding="utf-8")
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return sp.CompletedProcess(cmd, 1)
+
+    monkeypatch.setattr(package_bootstrap.subprocess, "run", fake_run)
+    assert package_bootstrap.venv_is_stale(venv_dir, python) is True
+    assert calls == [[str(python), "-c", "import pip"]]
+
+    monkeypatch.setattr(
+        package_bootstrap.subprocess, "run", lambda cmd, **kw: sp.CompletedProcess(cmd, 0)
+    )
+    assert package_bootstrap.venv_is_stale(venv_dir, python) is False

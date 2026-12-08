@@ -25,14 +25,17 @@ isoduration==20.11.0
 jiter==0.13.0
 jsonpointer==3.0.0
 netifaces2==0.0.22      # Handle network interfaces
-# Python 3.13+ needs newer wheels for these two scientific deps.
+# Python 3.13+/3.14+ need newer wheels for these two scientific deps
+# (older pins have no wheel there and pip falls back to a source build).
 numpy==2.0.1; python_version < "3.13"   # For numerical operations
-numpy==2.1.0; python_version >= "3.13"
+numpy==2.1.0; python_version >= "3.13" and python_version < "3.14"
+numpy==2.3.5; python_version >= "3.14"
 openpyxl==3.1.5         # For Excel file handling
 opentui==0.1.2          # Modern terminal UI for interactive workflows
 packaging==26.0
 pandas==2.2.2; python_version < "3.13"  # For data manipulation
-pandas==2.2.3; python_version >= "3.13"
+pandas==2.2.3; python_version >= "3.13" and python_version < "3.14"
+pandas==2.3.3; python_version >= "3.14"
 psutil==7.0.0
 pycares==5.0.1
 pycparser==3.0

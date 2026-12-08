@@ -28,6 +28,7 @@ from handlers.package_bootstrap import (
     requirements_stamp_matches,
     requirements_stamp_path,
     resolve_bootstrap_paths,
+    venv_is_stale,
     write_requirements_stamp,
 )
 from handlers.package_downloads import build_download_action, validate_download_url
@@ -301,6 +302,21 @@ class PackageHandler(Config, DisplayHandler, Commands):
 
         if in_project_venv:
             return True
+
+        if venv_is_stale(venv_dir, venv_python):
+            # Built for an interpreter that is gone (system Python upgrade):
+            # its packages are unreachable, so rebuild it from scratch.
+            cls._emit_message(
+                "[Bootstrap] Project virtualenv belongs to a Python that is no longer "
+                "installed. Rebuilding it..."
+            )
+            try:
+                shutil.rmtree(venv_dir)
+            except OSError as error:
+                cls._emit_message(
+                    f"[Bootstrap] Could not remove stale virtualenv {venv_dir}: {error}"
+                )
+                return False
 
         if not venv_dir.exists():
             cls._emit_message("[Bootstrap] First run detected. Creating project virtualenv...")

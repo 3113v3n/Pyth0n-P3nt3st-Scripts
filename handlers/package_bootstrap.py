@@ -44,6 +44,34 @@ def is_running_in_project_venv(current_prefix: str | Path, venv_dir: str | Path)
     return prefix_path == venv_path or venv_path in prefix_path.parents
 
 
+def venv_is_stale(venv_dir: Path, venv_python: Path) -> bool:
+    """True when *venv_dir* exists but its interpreter can no longer use it.
+
+    A venv's ``bin/python`` is a symlink to the system interpreter it was built
+    from. After a system Python upgrade (3.13 -> 3.14 on a rolling distro) that
+    link either dangles or starts a newer interpreter that looks for
+    ``lib/python3.14/site-packages`` — which the venv does not have — so pip and
+    every installed package vanish. Asking the interpreter to import pip catches
+    both cases with one cheap subprocess.
+    """
+    if not venv_dir.exists():
+        return False
+    if not (venv_dir / "pyvenv.cfg").is_file():
+        return False  # not a venv we created; never touch it
+    if not venv_python.exists():  # dangling symlink
+        return True
+    try:
+        probe = subprocess.run(
+            [str(venv_python), "-c", "import pip"],
+            check=False,
+            capture_output=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return probe.returncode != 0
+
+
 def requirements_hash(requirements_file: Path) -> str:
     return hashlib.sha256(requirements_file.read_bytes()).hexdigest()
 
